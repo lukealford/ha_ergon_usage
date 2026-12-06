@@ -637,14 +637,11 @@ class _AuthenticatedRun:
         # Wait for EITHER state: already logged in (account link) or the
         # sign-in form.  Challenge pages show neither (only hidden WAF
         # inputs), so a generic "input" wait would mislead.
-        try:
-            await page.wait_for_selector(
-                ', '.join((*EMAIL_SELECTORS, 'a[href*="/portal/A-"]')),
-                timeout=LOGIN_WAIT_MS if not self._headful else CHALLENGE_WAIT_MS,
-            )
-        except Exception:  # noqa: BLE001 - challenge or blocked page
-            _check_portal_access(page.url, self._sign_in_stage, html=await page.content())
-            raise AuthenticationError() from None
+        await self._wait_for_sign_in_view(
+            page,
+            ', '.join((*EMAIL_SELECTORS, 'a[href*="/portal/A-"]')),
+            "Ergon showed neither the sign-in form nor the account dashboard before sign-in.",
+        )
         if await page.locator('a[href*="/portal/A-"]').count() > 0:
             # Session restored; no login needed.
             return
@@ -657,16 +654,27 @@ class _AuthenticatedRun:
         # The portal is a single-page app: after login the URL stays at
         # /portal while the dashboard renders.  Wait for the account link
         # (e.g. /portal/A-XXXXXXXX) to appear in the nav instead of watching
-        # the URL.  A failed login never renders it, so the bounded wait
-        # times out and is converted into an AuthenticationError.
+        # the URL.
+        await self._wait_for_sign_in_view(
+            page,
+            'a[href*="/portal/A-"]',
+            "Ergon did not show the account dashboard after the sign-in form was submitted.",
+        )
+
+    async def _wait_for_sign_in_view(self, page, selector: str, message: str) -> None:
         try:
             await page.wait_for_selector(
-                'a[href*="/portal/A-"]',
+                selector,
                 timeout=CHALLENGE_WAIT_MS if self._headful else LOGIN_WAIT_MS,
             )
-        except Exception:  # noqa: BLE001 - navigation failure means bad login
+        except Exception as error:  # noqa: BLE001
             _check_portal_access(page.url, self._sign_in_stage, html=await page.content())
-            raise AuthenticationError() from None
+            logger.warning(
+                "Ergon sign-in view unavailable: stage=%s error_type=%s",
+                self._sign_in_stage,
+                type(error).__name__,
+            )
+            raise AuthenticationError(message) from None
 
     @staticmethod
     async def _discover_account(page) -> str:

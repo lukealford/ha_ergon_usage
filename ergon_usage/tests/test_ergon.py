@@ -558,6 +558,30 @@ class TestFetchRolling:
 
 class TestLogin:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("after_submit", [False, True])
+    async def test_authentication_failure_identifies_sign_in_step(
+        self, after_submit, monkeypatch, caplog
+    ):
+        original_wait = FakePage.wait_for_selector
+        scenario = Scenario()
+
+        async def wait_for_selector(page, selector, timeout=None):
+            if "/portal/A-" in selector and bool(page.clicked) == after_submit:
+                raise FakeTimeoutError("private portal details")
+            return await original_wait(page, selector, timeout=timeout)
+
+        monkeypatch.setattr(FakePage, "wait_for_selector", wait_for_selector)
+        message = "after the sign-in form was submitted" if after_submit else "before sign-in"
+        with pytest.raises(AuthenticationError, match=message) as result:
+            await make_client(scenario).fetch_rates()
+        assert not result.value.retryable
+        assert "stage=rates_sign_in" in caplog.text
+        assert "error_type=FakeTimeoutError" in caplog.text
+        assert "private portal details" not in caplog.text
+        assert any(action.startswith("click:") for action in scenario.navigations) == after_submit
+        assert TARIFF_URL not in scenario.navigations
+
+    @pytest.mark.asyncio
     async def test_invalid_login_is_not_retryable(self):
         scenario = Scenario()
         scenario.login_succeeds = False
