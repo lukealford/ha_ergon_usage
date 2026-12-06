@@ -634,6 +634,14 @@ class Ledger:
             completed_backfill_days=completed["count"],
         )
 
+    def last_supply_period_start(self) -> str | None:
+        """Brisbane date (ISO) for which supply was last reconciled."""
+
+        return self.get_runtime("supply_period_start")
+
+    def set_supply_period_start(self, value: str) -> None:
+        self.set_runtime("supply_period_start", value)
+
 
 def _earlier(current: datetime | None, candidate: datetime) -> datetime:
     return candidate if current is None or candidate < current else current
