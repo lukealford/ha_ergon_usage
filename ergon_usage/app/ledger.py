@@ -341,6 +341,19 @@ class Ledger:
             for row in rows
         ]
 
+    def rate_scope(self, account_id: str | None) -> tuple[str, tuple[str, ...]] | None:
+        """Return the saved rate tariffs for an account, or the sole saved account."""
+        query = "SELECT DISTINCT account_id, tariff FROM tariff_rates"
+        parameters: tuple[str, ...] = ()
+        if account_id is not None:
+            query += " WHERE account_id = ?"
+            parameters = (account_id,)
+        rows = self._connection.execute(query + " ORDER BY tariff", parameters).fetchall()
+        accounts = {str(row["account_id"]) for row in rows}
+        if len(accounts) != 1:
+            return None
+        return accounts.pop(), tuple(str(row["tariff"]) for row in rows)
+
     def readings_from(
         self, account_id: str, tariff: str, earliest: datetime | None
     ) -> list[UsageReading]:

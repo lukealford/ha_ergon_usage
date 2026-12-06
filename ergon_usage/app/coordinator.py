@@ -42,6 +42,8 @@ MAX_BACKOFF_SECONDS = 300
 STARTUP_JITTER_MIN_SECONDS = 5
 STARTUP_JITTER_MAX_SECONDS = 60
 PORTAL_PAUSE_KEY = "portal_sync_paused"
+RATES_LAST_FETCH_DATE = "rates_last_fetch_date"
+RATES_LAST_FAILED_REFRESH_DATE = "rates_last_failed_refresh_date"
 
 
 @dataclass(frozen=True)
@@ -342,6 +344,7 @@ class Coordinator:
         rate_result = None
         if rates:
             rate_result = self._ledger.record_rates(rates)
+            self._ledger.set_runtime(RATES_LAST_FETCH_DATE, self._today_brisbane().isoformat())
             if rate_result.changed:
                 rate_boundary = rate_result.earliest_affected_boundary
 
@@ -383,33 +386,29 @@ class Coordinator:
     async def _fetch_rates_if_due(
         self, errors: list[str]
     ) -> tuple[TariffRate, ...]:
-        """Fetch rates from the portal at most once per Brisbane day.
-
-        The gate is the DATE OF OUR LAST FETCH (persisted in the ledger),
-        NOT the portal's observation timestamp — the portal reports rates
-        with a lagging/observed timestamp that can be days old, so gating
-        on it would re-fetch on every run.
-        """
-
-        last_fetch = self._ledger.get_runtime("rates_last_fetch_date")
-        if (
-            last_fetch == self._today_brisbane().isoformat()
-            and self._account_id is not None
-        ):
-            logger.info("Rates already fetched today; skipping.")
+        """Refresh saved rates once per Brisbane day."""
+        account_id = self._account_id or self._ledger.any_account_id()
+        saved_rates = self._ledger.rate_scope(account_id)
+        if saved_rates is not None:
+            self._account_id, saved_tariffs = saved_rates
             if not self._tariffs:
-                self._tariffs = self._ledger.distinct_tariffs(
-                    self._account_id
-                )
-            return ()
+                self._tariffs = saved_tariffs
+            today = self._today_brisbane().isoformat()
+            if self._ledger.get_runtime(RATES_LAST_FETCH_DATE) == today:
+                logger.info("Rates already fetched today; using saved rates.")
+                return ()
+            if self._ledger.get_runtime(RATES_LAST_FAILED_REFRESH_DATE) == today:
+                logger.info("Today's rate refresh failed; using saved rates until tomorrow.")
+                return ()
         rates = await self._fetch_rates(errors)
-        if not rates:
-            # Fetch failed (e.g. WAF/auth): do NOT arm the gate, so the
-            # next run retries the fetch once the portal is reachable.
-            return ()
-        self._ledger.set_runtime(
-            "rates_last_fetch_date", self._today_brisbane().isoformat()
-        )
+        if (
+            not rates
+            and saved_rates is not None
+            and not self._ledger.get_runtime(PORTAL_PAUSE_KEY)
+        ):
+            self._ledger.set_runtime(
+                RATES_LAST_FAILED_REFRESH_DATE, self._today_brisbane().isoformat()
+            )
         return rates
 
     async def _fetch_rates(self, errors: list[str]) -> tuple[TariffRate, ...]:
@@ -502,7 +501,8 @@ class Coordinator:
             logger.info("Cost data reset: removed %d rate rows.", cleared)
             # Force the next run to fetch fresh rates (one clean period),
             # and republish the FULL history once they exist.
-            self._ledger.set_runtime("rates_last_fetch_date", "2000-01-01")
+            self._ledger.set_runtime(RATES_LAST_FETCH_DATE, "")
+            self._ledger.set_runtime(RATES_LAST_FAILED_REFRESH_DATE, "")
             self._ledger.set_runtime("full_republish_pending", "1")
             # HA keeps orphaned statistic rows from earlier corrupt imports
             # (timestamps the clean ledger no longer produces).  Delete the

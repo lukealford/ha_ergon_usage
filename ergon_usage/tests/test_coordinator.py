@@ -450,6 +450,47 @@ async def test_rates_fetched_once_per_day(ledger, ergon, ha):
 
 
 @pytest.mark.asyncio
+async def test_restart_reuses_todays_rates_even_before_readings_are_stored(ledger, ergon, ha):
+    ledger.record_rates((ergon.rate,))
+    ledger.set_runtime("rates_last_fetch_date", ergon.today.isoformat())
+    coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+
+    await coordinator.run_once("startup")
+
+    assert "rates" not in ergon.calls
+    assert "rolling" in ergon.calls
+    assert coordinator.snapshot().rates[TARIFF].per_kwh_aud == ergon.rate.per_kwh_aud
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_reuses_cached_rates_for_the_rest_of_the_day(ledger, ergon, ha):
+    ledger.record_rates((ergon.rate,))
+    ledger.set_runtime("rates_last_fetch_date", "2000-01-01")
+    coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    original_fetch_rates = ergon.fetch_rates
+
+    async def failing_fetch_rates():
+        ergon.calls.append("rates")
+        raise ExtractionError("No tariff cards found on the tariff page.")
+
+    ergon.fetch_rates = failing_fetch_rates
+    first = await coordinator.run_once("manual")
+    assert first.errors
+    assert ledger.get_runtime("rates_last_fetch_date") == "2000-01-01"
+    assert coordinator.snapshot().rates[TARIFF].per_kwh_aud == ergon.rate.per_kwh_aud
+
+    restarted, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    await restarted.run_once("startup")
+    assert ergon.calls.count("rates") == 1
+    assert ergon.calls.count("rolling") == 2
+
+    ergon.fetch_rates = original_fetch_rates
+    restarted._now_func = lambda: datetime.now(UTC) + timedelta(days=1)
+    await restarted.run_once("scheduled")
+    assert ergon.calls.count("rates") == 2
+
+
+@pytest.mark.asyncio
 async def test_failed_rate_fetch_does_not_arm_the_gate(ledger, ergon, ha):
     # A failed authentication must leave rates due when the operator resumes.
     coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)

@@ -19,6 +19,9 @@ sync status — never your credentials.
 - Performs a one-time historical backfill (up to 365 days) in bounded batches,
   starting with the newest pending day and resuming across restarts.
 - Re-syncs every `poll_interval_hours` to pick up fresh rolling usage.
+- Refreshes saved tariff rates once per Brisbane day. If a refresh fails
+  without pausing portal access, the add-on keeps using the saved rates
+  until the next day.
 - Exposes `/health` and a sanitized `/api/status` on the ingress port.
 
 ## Installing (add-on store — NOT HACS)
