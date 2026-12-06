@@ -133,6 +133,9 @@ sync** on the add-on dashboard.
 Portal access warnings log the sync stage, the detected signal, and the HTTP
 status when available. This records what the add-on observed without exposing
 credentials, cookies, or portal response bodies.
+On a sign-in wait failure, the `Ergon sign-in page` entry adds the checkpoint,
+page category, and a list of recognized HTML elements. It omits raw HTML,
+page text, full URLs, and form values.
 
 ## Architecture
 

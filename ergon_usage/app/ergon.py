@@ -16,6 +16,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Awaitable, Callable, Literal
 from urllib.parse import urlsplit
@@ -40,8 +41,9 @@ PORTAL_BASE = "https://myaccount.ergonretail.com.au/portal"
 USAGE_URL_TEMPLATE = PORTAL_BASE + "/{account}/tariff-metering/usage"
 TARIFF_URL_TEMPLATE = PORTAL_BASE + "/{account}/tariff-metering"
 
-# Bounded wait (ms) for the portal to load after submitting credentials.
+# Bounded waits for the sign-in form and for the dashboard after submission.
 LOGIN_WAIT_MS = 15_000
+POST_SIGN_IN_WAIT_MS = 45_000
 # Bounded wait (ms) for the usage page's XHR data to arrive after load.
 USAGE_XHR_WAIT_MS = 15_000
 # Bounded wait (ms) for the usage chart's bars to render (low-memory hosts
@@ -112,6 +114,12 @@ SUBMIT_SELECTORS = (
     'button[type="submit"]',
     'input[type="submit"]',
 )
+_ACCOUNT_LINK = 'a[href*="/portal/A-"]'
+_VERIFICATION_BUTTON_ID = "amzn-captcha-verify-button"
+_LOCKOUT_MESSAGE = "Your account has been locked"
+_POST_SIGN_IN_VIEW = (
+    f'{_ACCOUNT_LINK}, #{_VERIFICATION_BUTTON_ID}, :text-matches("{_LOCKOUT_MESSAGE}", "i")'
+)
 
 
 def _requires_verification(response) -> bool:
@@ -124,9 +132,9 @@ def _portal_access_block(
     url: str, *, response=None, html: str = "", signed_in: bool = False
 ) -> tuple[str, str] | None:
     page_html = html.lower()
-    if "your account has been locked" in page_html:
+    if _LOCKOUT_MESSAGE.lower() in page_html:
         return "account_locked", "Ergon reports that the account is locked."
-    if _requires_verification(response) or "amzn-captcha-verify-button" in page_html:
+    if _requires_verification(response) or _VERIFICATION_BUTTON_ID in page_html:
         return "verification_required", "Ergon requires browser verification."
     if response is not None and response.status in {401, 403, 429}:
         return "access_denied", f"Ergon denied portal access (HTTP {response.status})."
@@ -155,6 +163,55 @@ def _check_portal_access(
         signal, message = block
         _log_portal_block(stage, signal, response)
         raise AuthenticationError(message)
+
+
+class _SignInPageMarkers(HTMLParser):
+    """Collect only a fixed set of structural markers from a sign-in page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.markers: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        role = attributes.get("role")
+        if tag in {"form", "iframe", "dialog", "main", "noscript"}:
+            self.markers.add(tag)
+        if role in {"alert", "alertdialog", "dialog"}:
+            self.markers.add(role)
+        if tag == "input":
+            input_type = (attributes.get("type") or "").lower()
+            if input_type in {"email", "password"}:
+                self.markers.add(f"{input_type}_input")
+        if tag == "a" and "/portal/A-" in (attributes.get("href") or ""):
+            self.markers.add("account_link")
+        if attributes.get("id") == _VERIFICATION_BUTTON_ID:
+            self.markers.add("verification_button")
+
+
+def _log_sign_in_page(stage: str, checkpoint: str, url: str, html: str | None) -> None:
+    """Log a page category and marker names without emitting source HTML."""
+    location = urlsplit(url)
+    page_kind = "other"
+    if location.hostname == urlsplit(LOGIN_URL).hostname:
+        page_kind = "sign_in"
+    elif location.hostname == urlsplit(PORTAL_BASE).hostname:
+        if location.path.startswith("/auth/"):
+            page_kind = "sign_in"
+        elif location.path.startswith("/portal"):
+            page_kind = "portal"
+    markers = "unavailable"
+    if html is not None:
+        try:
+            parser = _SignInPageMarkers()
+            parser.feed(html)
+            markers = ",".join(sorted(parser.markers)) or "none"
+        except (ValueError, AssertionError):
+            pass
+    logger.warning(
+        "Ergon sign-in page: stage=%s checkpoint=%s page=%s markers=%s",
+        stage, checkpoint, page_kind, markers,
+    )
 
 
 async def _dismiss_better_offer(page) -> None:
@@ -639,10 +696,12 @@ class _AuthenticatedRun:
         # inputs), so a generic "input" wait would mislead.
         await self._wait_for_sign_in_view(
             page,
-            ', '.join((*EMAIL_SELECTORS, 'a[href*="/portal/A-"]')),
+            ", ".join((*EMAIL_SELECTORS, _ACCOUNT_LINK)),
             "Ergon showed neither the sign-in form nor the account dashboard before sign-in.",
+            checkpoint="before_submit",
+            timeout=LOGIN_WAIT_MS,
         )
-        if await page.locator('a[href*="/portal/A-"]').count() > 0:
+        if await page.locator(_ACCOUNT_LINK).count() > 0:
             # Session restored; no login needed.
             return
         email_selector = await _first_visible(page, EMAIL_SELECTORS)
@@ -651,24 +710,38 @@ class _AuthenticatedRun:
         await page.fill(password_selector, self._settings.ergon_password)
         submit_selector = await _first_visible(page, SUBMIT_SELECTORS)
         await page.click(submit_selector)
-        # The portal is a single-page app: after login the URL stays at
-        # /portal while the dashboard renders.  Wait for the account link
-        # (e.g. /portal/A-XXXXXXXX) to appear in the nav instead of watching
-        # the URL.
+        # Wait on the existing page for the dashboard or a visible access block.
+        message = "Ergon did not show the account dashboard after the sign-in form was submitted."
         await self._wait_for_sign_in_view(
             page,
-            'a[href*="/portal/A-"]',
-            "Ergon did not show the account dashboard after the sign-in form was submitted.",
+            _POST_SIGN_IN_VIEW,
+            message,
+            checkpoint="after_submit",
+            timeout=POST_SIGN_IN_WAIT_MS,
         )
+        html = await page.content()
+        dashboard_found = await page.locator(_ACCOUNT_LINK).count() > 0
+        if not dashboard_found:
+            _log_sign_in_page(self._sign_in_stage, "after_submit", page.url, html)
+        _check_portal_access(page.url, self._sign_in_stage, html=html)
+        if not dashboard_found:
+            raise AuthenticationError(message)
 
-    async def _wait_for_sign_in_view(self, page, selector: str, message: str) -> None:
+    async def _wait_for_sign_in_view(
+        self, page, selector: str, message: str, *, checkpoint: str, timeout: int
+    ) -> None:
         try:
             await page.wait_for_selector(
                 selector,
-                timeout=CHALLENGE_WAIT_MS if self._headful else LOGIN_WAIT_MS,
+                timeout=CHALLENGE_WAIT_MS if self._headful else timeout,
             )
         except Exception as error:  # noqa: BLE001
-            _check_portal_access(page.url, self._sign_in_stage, html=await page.content())
+            try:
+                html = await page.content()
+            except Exception:  # noqa: BLE001 - the page may be navigating or closed
+                html = None
+            _log_sign_in_page(self._sign_in_stage, checkpoint, page.url, html)
+            _check_portal_access(page.url, self._sign_in_stage, html=html or "")
             logger.warning(
                 "Ergon sign-in view unavailable: stage=%s error_type=%s",
                 self._sign_in_stage,
@@ -817,7 +890,6 @@ _INSPECTION_NAVIGATION_ERRORS = (
 )
 CLICK_SETTLE_MS = 500
 
-_ACCOUNT_LINK = 'a[href*="/portal/A-"]'
 
 
 class VerificationSession:

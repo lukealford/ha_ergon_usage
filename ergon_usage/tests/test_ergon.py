@@ -206,6 +206,8 @@ class FakePage:
             self.scenario.waited_for_url += 1
             if self.scenario.login_succeeds:
                 self.url = self.scenario.post_login_url
+                if 'button[type="submit"]' in self.clicked:
+                    self.visible_selectors.add('a[href*="/portal/A-"]')
             else:
                 raise FakeTimeoutError(f"Timeout {timeout}ms waiting for {selector}.")
         return
@@ -557,6 +559,94 @@ class TestFetchRolling:
 
 
 class TestLogin:
+    @pytest.mark.asyncio
+    async def test_sign_in_failure_logs_page_structure_without_private_data(
+        self, monkeypatch, caplog
+    ):
+        original_wait = FakePage.wait_for_selector
+        scenario = Scenario()
+
+        async def wait_for_selector(page, selector, timeout=None):
+            if "/portal/A-" in selector and page.clicked:
+                page.url = "https://myaccount.ergonretail.com.au/auth/signin?callback=private-query"
+                scenario.page_html = """
+                    <title>Private account page</title>
+                    <form action="/auth/private-action">
+                        <input type="email" value="private-email">
+                        <input type="password" value="private-password">
+                        <input type="hidden" value="private-token">
+                        <button>Sign in</button>
+                        <div role="alert">Private error text</div>
+                    </form>
+                    <iframe src="https://example.test/private-frame"></iframe>
+                    <script>var customer = "private-customer";</script>
+                """
+                raise FakeTimeoutError("private browser error")
+            return await original_wait(page, selector, timeout=timeout)
+
+        monkeypatch.setattr(FakePage, "wait_for_selector", wait_for_selector)
+        with pytest.raises(AuthenticationError, match="after the sign-in form was submitted"):
+            await make_client(scenario).fetch_rates()
+
+        assert "checkpoint=after_submit" in caplog.text
+        assert "page=sign_in" in caplog.text
+        for marker in ("form", "email_input", "password_input", "alert", "iframe"):
+            assert marker in caplog.text
+        assert "private" not in caplog.text.lower()
+
+    @pytest.mark.asyncio
+    async def test_slow_dashboard_can_finish_after_one_sign_in_submission(self, monkeypatch):
+        original_wait = FakePage.wait_for_selector
+        scenario = Scenario()
+        scenario.page_html = TARIFF_HTML
+
+        async def wait_for_selector(page, selector, timeout=None):
+            if "/portal/A-" in selector and page.clicked and timeout < 30_000:
+                raise FakeTimeoutError("dashboard took 30 seconds to load")
+            return await original_wait(page, selector, timeout=timeout)
+
+        monkeypatch.setattr(FakePage, "wait_for_selector", wait_for_selector)
+        rates = await make_client(scenario).fetch_rates()
+        assert rates
+        assert scenario.navigations.count('click:button[type="submit"]') == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("marker", "html", "message"),
+        [
+            (
+                "#amzn-captcha-verify-button",
+                '<button id="amzn-captcha-verify-button">Begin</button>',
+                "requires browser verification",
+            ),
+            (
+                "Your account has been locked",
+                "<p>Your account has been locked for an hour.</p>",
+                "account is locked",
+            ),
+        ],
+    )
+    async def test_sign_in_stops_when_an_explicit_block_appears(
+        self, marker, html, message, monkeypatch, caplog
+    ):
+        original_wait = FakePage.wait_for_selector
+        scenario = Scenario()
+
+        async def wait_for_selector(page, selector, timeout=None):
+            if "/portal/A-" in selector and page.clicked:
+                assert marker in selector
+                scenario.page_html = html
+                return
+            return await original_wait(page, selector, timeout=timeout)
+
+        monkeypatch.setattr(FakePage, "wait_for_selector", wait_for_selector)
+        with pytest.raises(AuthenticationError, match=message) as result:
+            await make_client(scenario).fetch_rates()
+        assert not result.value.retryable
+        assert "stage=rates_sign_in" in caplog.text
+        assert scenario.navigations.count('click:button[type="submit"]') == 1
+        assert TARIFF_URL not in scenario.navigations
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("after_submit", [False, True])
     async def test_authentication_failure_identifies_sign_in_step(
