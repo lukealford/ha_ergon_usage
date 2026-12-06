@@ -560,6 +560,49 @@ class TestFetchRolling:
 
 class TestLogin:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("appears_late", [False, True])
+    async def test_landing_offer_is_closed_before_restored_dashboard_check(
+        self, monkeypatch, appears_late
+    ):
+        scenario = Scenario()
+        scenario.usage_responses = [usage_json_response()]
+        original_locator = FakePage.locator
+        original_wait = FakePage.wait_for_selector
+        offer_visible = not appears_late
+
+        class OfferDialog(FakePage._Locator):
+            def get_by_role(self, role, *, name):
+                assert role == "button" and name.fullmatch("Close")
+                return self
+
+            async def click(self, **kwargs):
+                nonlocal offer_visible
+                scenario.navigations.append("close-offer")
+                offer_visible = False
+
+        def locator(page, selector):
+            if "dialog" in selector and offer_visible and page.url == LOGIN_URL:
+                return OfferDialog(1)
+            return original_locator(page, selector)
+
+        async def wait_for_selector(page, selector, timeout=None):
+            nonlocal offer_visible
+            if page.url == LOGIN_URL and "/portal/A-" in selector:
+                if "close-offer" not in scenario.navigations:
+                    offer_visible = True
+                    raise FakeTimeoutError("dashboard hidden by offer")
+                page.visible_selectors.add('a[href*="/portal/A-"]')
+            return await original_wait(page, selector, timeout=timeout)
+
+        monkeypatch.setattr(FakePage, "locator", locator)
+        monkeypatch.setattr(FakePage, "wait_for_selector", wait_for_selector)
+        await make_client(scenario).fetch_rolling()
+
+        assert scenario.navigations.count(LOGIN_URL) == 1
+        assert scenario.navigations.count("close-offer") == 1
+        assert 'click:button[type="submit"]' not in scenario.navigations
+
+    @pytest.mark.asyncio
     async def test_sign_in_failure_logs_page_structure_without_private_data(
         self, monkeypatch, caplog
     ):

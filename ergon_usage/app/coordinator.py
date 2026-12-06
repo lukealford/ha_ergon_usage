@@ -639,7 +639,6 @@ class Coordinator:
                 )
                 break  # stop the remaining batch after a failure
             processed += 1
-            logger.info("Backfill day %s complete.", day.isoformat())
         return processed, failed
 
     async def _process_backfill_day(self, day: date, errors: list[str]) -> bool:
@@ -686,6 +685,7 @@ class Coordinator:
             # written only after Home Assistant acknowledges every import.
             return False
         self._ledger.complete_backfill(day)
+        logger.info("Backfill day %s complete.", day.isoformat())
         return True
 
     async def _fetch_day(self, day: date, errors: list[str]) -> FetchResult | None:

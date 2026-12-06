@@ -214,14 +214,17 @@ def local_interval(day: date, hour: int) -> datetime:
 
 
 @pytest.mark.asyncio
-async def test_empty_backfill_day_stays_pending_and_retries(ledger, ergon, ha):
+async def test_pending_backfill_day_logs_a_retry_without_completion(ledger, ergon, ha, caplog):
     # An empty backfill day must NOT be checkpointed: it stays pending so a
     # later batch retries it, until the empty-attempt limit is reached.
     settings = FakeSettings(initial_history_days=3, backfill_batch_days=30)
     empty_day = ergon.today - timedelta(days=3)
     ergon.empty_days = {empty_day}
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
-    await coordinator.run_once("startup")
+    with caplog.at_level("INFO", logger="app.coordinator"):
+        await coordinator.run_once("startup")
+    assert f"Backfill {empty_day}: no data" in caplog.text
+    assert f"Backfill day {empty_day} complete" not in caplog.text
     start = backfill_start(ergon, 3)
     assert empty_day in ledger.pending_backfill(start, ergon.today)
     assert ledger.status().completed_backfill_days == 2

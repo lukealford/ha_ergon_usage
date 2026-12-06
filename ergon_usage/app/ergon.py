@@ -214,22 +214,23 @@ def _log_sign_in_page(stage: str, checkpoint: str, url: str, html: str | None) -
     )
 
 
-async def _dismiss_better_offer(page) -> None:
+async def _dismiss_better_offer(page) -> bool:
     """Close the optional tariff offer using its own X button."""
     dialog = page.locator(
         "dialog, [role='dialog'], [aria-modal='true'], .modal-content"
     ).filter(has_text=BETTER_OFFER_TITLE, visible=True)
     if not await dialog.count():
-        return
+        return False
     close = dialog.get_by_role("button", name=OFFER_CLOSE_NAME).filter(visible=True)
     if await close.count() != 1:
-        return
+        return False
     try:
         await close.click(timeout=OFFER_CLOSE_TIMEOUT_MS)
     except Exception:  # noqa: BLE001 - the optional offer may disappear on its own
         logger.debug("The Better Offer close button was unavailable.")
-        return
+        return False
     logger.info("Closed the Ergon Better Offer dialog.")
+    return True
 
 # Walks every rendered Recharts bar shape and reads the React fiber's
 # ``memoizedProps.payload`` object, which carries the hourly usage row
@@ -691,6 +692,7 @@ class _AuthenticatedRun:
         _check_portal_access(
             page.url, self._sign_in_stage, response=response, html=await page.content()
         )
+        await _dismiss_better_offer(page)
         # Wait for EITHER state: already logged in (account link) or the
         # sign-in form.  Challenge pages show neither (only hidden WAF
         # inputs), so a generic "input" wait would mislead.
@@ -730,24 +732,34 @@ class _AuthenticatedRun:
     async def _wait_for_sign_in_view(
         self, page, selector: str, message: str, *, checkpoint: str, timeout: int
     ) -> None:
-        try:
-            await page.wait_for_selector(
-                selector,
-                timeout=CHALLENGE_WAIT_MS if self._headful else timeout,
-            )
-        except Exception as error:  # noqa: BLE001
+        for attempt in range(2):
             try:
-                html = await page.content()
-            except Exception:  # noqa: BLE001 - the page may be navigating or closed
-                html = None
-            _log_sign_in_page(self._sign_in_stage, checkpoint, page.url, html)
-            _check_portal_access(page.url, self._sign_in_stage, html=html or "")
-            logger.warning(
-                "Ergon sign-in view unavailable: stage=%s error_type=%s",
-                self._sign_in_stage,
-                type(error).__name__,
-            )
-            raise AuthenticationError(message) from None
+                await page.wait_for_selector(
+                    selector,
+                    timeout=CHALLENGE_WAIT_MS if self._headful else timeout,
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                try:
+                    html = await page.content()
+                except Exception:  # noqa: BLE001 - the page may be navigating or closed
+                    html = None
+                _check_portal_access(page.url, self._sign_in_stage, html=html or "")
+                # The offer can appear while the dashboard is still loading.
+                if (
+                    attempt == 0
+                    and checkpoint == "before_submit"
+                    and html is not None
+                    and await _dismiss_better_offer(page)
+                ):
+                    continue
+                _log_sign_in_page(self._sign_in_stage, checkpoint, page.url, html)
+                logger.warning(
+                    "Ergon sign-in view unavailable: stage=%s error_type=%s",
+                    self._sign_in_stage,
+                    type(error).__name__,
+                )
+                raise AuthenticationError(message) from None
 
     @staticmethod
     async def _discover_account(page) -> str:
