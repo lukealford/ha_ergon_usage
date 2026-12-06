@@ -219,6 +219,36 @@ def local_interval(day: date, hour: int) -> datetime:
 
 
 @pytest.mark.asyncio
+async def test_csv_adds_missing_hours_and_publishes_while_portal_is_paused(ledger, ergon, ha):
+    day = ergon.today - timedelta(days=1)
+    original = UsageReading(ACCOUNT, TARIFF, local_interval(day, 0), Decimal("99"))
+    ledger.upsert_readings([original])
+    ledger.set_runtime("portal_sync_paused", "Portal paused for verification.")
+    coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    source = "\n".join([
+        "100,NEM12",
+        "200,METER,,E1,E1,,,kWh,30",
+        ",".join(["300", day.strftime("%Y%m%d"), *(["0.5"] * 48), "A"]),
+        "900",
+    ]).encode()
+
+    assert coordinator.start_csv_import(source)
+    assert not coordinator.start_csv_import(source)
+    summary = await coordinator._run_task
+    assert summary.readings_new == 23
+    assert summary.readings_corrected == 0
+    assert not summary.errors
+    assert ledger.readings_from(ACCOUNT, TARIFF, None)[0] == original
+    assert ha.calls
+    assert ergon.calls == []
+    assert coordinator.snapshot().phase == "paused"
+
+    assert coordinator.start_csv_import(source)
+    summary = await coordinator._run_task
+    assert not summary.errors and summary.readings_new == 0
+
+
+@pytest.mark.asyncio
 async def test_backfill_fetches_partial_days_and_reuses_complete_days(ledger, ergon, ha):
     complete_day = ergon.today - timedelta(days=1)
     partial_day = ergon.today - timedelta(days=2)
@@ -672,6 +702,36 @@ async def test_authentication_error_stops_without_retry(ledger, ergon, ha):
     assert restarted.resume_sync() == (True, False)
     await restarted._run_task
     assert ergon.requested_days[1] == failing_day
+
+
+@pytest.mark.asyncio
+async def test_resume_starts_at_interrupted_day_without_restarting_earlier_work(ledger, ergon, ha):
+    days = [ergon.today - timedelta(days=offset) for offset in range(1, 6)]
+    complete, empty, interrupted, next_day, outside_batch = days
+    settings = FakeSettings(initial_history_days=5, backfill_batch_days=4)
+    coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    coordinator.reset_backfill(5)
+    ergon.empty_days = {empty}
+    ergon.day_failures[interrupted] = [AuthenticationError()]
+    ergon.day_failures[next_day] = [AuthenticationError()]
+
+    await coordinator.run_once("manual")
+    assert ergon.calls == ["rates", "rolling", ("day", complete), ("day", empty), ("day", interrupted)]
+    assert coordinator.snapshot().phase == "paused"
+
+    restarted, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    assert restarted.resume_sync() == (True, False)
+    await restarted._run_task
+    assert ergon.calls[5:] == [("day", interrupted), ("day", next_day)]
+    assert restarted.snapshot().phase == "paused"
+
+    assert restarted.resume_sync() == (True, False)
+    await restarted._run_task
+    assert ergon.calls[7:] == [("day", next_day)]
+    assert ledger.pending_backfill(outside_batch, ergon.today) == [outside_batch, empty]
+
+    await restarted.run_once("scheduled")
+    assert ergon.calls[8:] == ["rolling", ("day", empty), ("day", outside_batch)]
 
 
 @pytest.mark.asyncio

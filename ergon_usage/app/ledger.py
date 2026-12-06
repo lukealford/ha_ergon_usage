@@ -153,7 +153,9 @@ class Ledger:
         else:
             self._connection.commit()
 
-    def upsert_readings(self, readings: Sequence[UsageReading]) -> UpsertResult:
+    def upsert_readings(
+        self, readings: Sequence[UsageReading], *, preserve_existing: bool = False
+    ) -> UpsertResult:
         new = unchanged = corrected = 0
         earliest_changed: datetime | None = None
         with self._transaction():
@@ -183,7 +185,7 @@ class Ledger:
                         ),
                     )
                     earliest_changed = _earlier(earliest_changed, reading.interval_start)
-                elif Decimal(row["kwh"]) == reading.kwh:
+                elif preserve_existing or Decimal(row["kwh"]) == reading.kwh:
                     unchanged += 1
                 else:
                     corrected += 1
@@ -418,15 +420,18 @@ class Ledger:
 
     def set_runtime(self, key: str, value: str) -> None:
         """Persist a runtime value across restarts."""
+        self.set_runtime_values({key: value})
 
-        key = _require_text(key, "key")
+    def set_runtime_values(self, values: dict[str, str]) -> None:
+        """Persist related runtime values in one transaction."""
+        rows = [(_require_text(key, "key"), value) for key, value in values.items()]
         with self._transaction():
-            self._connection.execute(
+            self._connection.executemany(
                 """
                 INSERT INTO runtime_status (key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
-                (key, value),
+                rows,
             )
 
     def cost_components_from(

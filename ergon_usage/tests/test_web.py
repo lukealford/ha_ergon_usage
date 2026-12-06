@@ -99,6 +99,13 @@ class FakeCoordinator:
         self.requests: list[str] = []
         self.runs: list[str] = []
         self.busy = False
+        self.csv_uploads: list[bytes] = []
+
+    def start_csv_import(self, data: bytes) -> bool:
+        if self.busy:
+            return False
+        self.csv_uploads.append(data)
+        return True
 
     def snapshot(self):
         return self.snapshot_value
@@ -189,6 +196,30 @@ async def test_paused_dashboard_offers_explicit_resume(aiohttp_client_factory, c
     assert response.status == 202
     assert (await response.json())["accepted"] is True
     assert coordinator.requests == ["manual"]
+
+
+@pytest.mark.asyncio
+async def test_csv_upload_queues_file_and_rejects_busy_or_oversize_requests(
+    aiohttp_client_factory, coordinator, monkeypatch
+):
+    import app.web as web_module
+
+    monkeypatch.setattr(web_module, "MAX_CSV_BYTES", 32)
+    client = await aiohttp_client_factory(create_app(coordinator))
+    page = await client.get("/")
+    assert "Import CSV" in await page.text()
+    source = b"100,NEM12\n900\n"
+    media_type = {"Content-Type": "application/octet-stream"}
+    accepted = await client.post("/api/import-csv", data=source, headers=media_type)
+    assert accepted.status == 202
+    assert coordinator.csv_uploads == [source]
+
+    oversized = await client.post("/api/import-csv", data=b"x" * 33, headers=media_type)
+    assert oversized.status == 413
+    coordinator.busy = True
+    busy = await client.post("/api/import-csv", data=source, headers=media_type)
+    assert busy.status == 409
+    assert coordinator.csv_uploads == [source]
 
 
 @pytest.mark.asyncio

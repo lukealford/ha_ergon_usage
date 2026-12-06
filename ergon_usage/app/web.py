@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
+from .nem12 import MAX_CSV_BYTES
+
 logger = logging.getLogger(__name__)
 
 _INGRESS_PORT = 8099
@@ -344,7 +346,9 @@ def render_index(payload: dict[str, Any]) -> str:
             )
         last_run_html = (
             "<div class=\"stat\"><span class=\"muted\">Last run</span><span>"
-            + html.escape(str(last_run["reason"]))
+            + html.escape(
+                "NEM12 CSV import" if last_run["reason"] == "csv_import" else str(last_run["reason"])
+            )
             + " — "
             + ", ".join(run_bits)
             + "</span></div>"
@@ -359,6 +363,11 @@ def render_index(payload: dict[str, Any]) -> str:
         if error
         else ""
     )
+    if paused and last_run and last_run["reason"] == "csv_import":
+        error_html += "".join(
+            f'<div class="error-box">{html.escape(message)}</div>'
+            for message in last_run["errors"]
+        )
     body = (
         '<h1><span class="logo">E</span>Ergon Usage</h1>'
         '<div class="card">'
@@ -382,6 +391,11 @@ def render_index(payload: dict[str, Any]) -> str:
         "WAF verification</button></a>"
         '<details style="margin-left:auto">'
         '<summary class="muted" style="cursor:pointer;font-size:12px">Maintenance</summary>'
+        '<form id="import-csv" class="toolbar" style="margin-top:8px">'
+        '<label for="usage-csv">Ergon NEM12 export</label>'
+        '<input type="file" id="usage-csv" accept=".csv,text/csv" required>'
+        '<button type="submit" class="secondary">Import CSV</button>'
+        "</form>"
         '<div class="toolbar" style="margin-top:8px">'
         '<input type="number" id="reset-days" min="1" max="730" value="14" '
         'style="width:80px;padding:8px;border:1px solid var(--divider-color);'
@@ -456,6 +470,25 @@ def render_index(payload: dict[str, Any]) -> str:
         "    }"
         "  } catch (e) {}"
         "})();"
+        "document.getElementById('import-csv').addEventListener('submit', async (ev) => {"
+        "  ev.preventDefault();"
+        "  const file = document.getElementById('usage-csv').files[0];"
+        "  if (!file) return;"
+        "  const btn = ev.currentTarget.querySelector('button');"
+        "  btn.disabled = true;"
+        "  runNote.textContent = 'Uploading CSV…';"
+        "  try {"
+        "    const r = await fetch('./api/import-csv', {method: 'POST',"
+        "      headers: {'Content-Type': 'application/octet-stream'}, body: file});"
+        "    if (!r.ok) {"
+        "      const s = await r.json();"
+        "      runNote.textContent = s.error || 'Could not upload the CSV.';"
+        "      return;"
+        "    }"
+        "    setRunning(true); pollPhase();"
+        "  } catch (e) { runNote.textContent = 'Could not upload the CSV.'; }"
+        "  finally { btn.disabled = false; }"
+        "});"
         "document.getElementById('reset-backfill').addEventListener('click', async () => {"
         "  const btn = document.getElementById('reset-backfill');"
         "  const days = parseInt(document.getElementById('reset-days').value, 10);"
@@ -636,6 +669,23 @@ def create_app(coordinator: Any, verification: Any = None) -> web.Application:
             )
         )
 
+    async def import_csv(request: web.Request) -> web.Response:
+        if request.content_type != "application/octet-stream":
+            return _no_store(web.json_response({"error": "Select a CSV file."}, status=415))
+        data = bytearray()
+        if (request.content_length or 0) <= MAX_CSV_BYTES:
+            async for chunk in request.content.iter_chunked(65_536):
+                data.extend(chunk)
+                if len(data) > MAX_CSV_BYTES:
+                    break
+        if (request.content_length or 0) > MAX_CSV_BYTES or len(data) > MAX_CSV_BYTES:
+            return _no_store(web.json_response({"error": "The CSV exceeds 8 MiB."}, status=413))
+        if not data:
+            return _no_store(web.json_response({"error": "Select a nonempty CSV file."}, status=400))
+        if not coordinator.start_csv_import(bytes(data)):
+            return _no_store(web.json_response({"error": "Wait for the current sync to finish."}, status=409))
+        return _no_store(web.json_response({"accepted": True}, status=202))
+
     async def reset_backfill(request: web.Request) -> web.Response:
         try:
             payload = await request.json()
@@ -749,6 +799,7 @@ def create_app(coordinator: Any, verification: Any = None) -> web.Application:
     app.router.add_get("/api/status", status)
     app.router.add_post("/api/run", run_now)
     app.router.add_post("/api/resume-sync", resume_sync)
+    app.router.add_post("/api/import-csv", import_csv)
     app.router.add_post("/api/reset-backfill", reset_backfill)
     app.router.add_post("/api/republish", republish)
     app.router.add_post("/api/reset-cost-data", reset_cost_data)

@@ -24,6 +24,7 @@ from .errors import AuthenticationError, ErgonError
 from .home_assistant import HomeAssistantClient, StatisticMetadata
 from .ledger import EMPTY_DAY_ATTEMPT_LIMIT, Ledger
 from .models import StatisticPoint, TariffRate
+from .nem12 import Nem12Error, parse_nem12
 from .normalize import BRISBANE, statistic_id
 from .tou import (
     WINDOWS as TOU_WINDOWS,
@@ -36,12 +37,13 @@ from .tou import (
 
 logger = logging.getLogger(__name__)
 
-Reason = Literal["startup", "scheduled", "manual", "republish"]
+Reason = Literal["startup", "scheduled", "manual", "republish", "csv_import"]
 
 MAX_BACKOFF_SECONDS = 300
 STARTUP_JITTER_MIN_SECONDS = 5
 STARTUP_JITTER_MAX_SECONDS = 60
 PORTAL_PAUSE_KEY = "portal_sync_paused"
+BACKFILL_RESUME_DAYS = "backfill_resume_days"
 RATES_LAST_FETCH_DATE = "rates_last_fetch_date"
 RATES_LAST_FAILED_REFRESH_DATE = "rates_last_failed_refresh_date"
 
@@ -219,7 +221,7 @@ class Coordinator:
         pending request and returns ``(True, True)`` so nothing is lost.
         """
 
-        if reason != "republish" and self._ledger.get_runtime(PORTAL_PAUSE_KEY):
+        if reason not in {"republish", "csv_import"} and self._ledger.get_runtime(PORTAL_PAUSE_KEY):
             return (False, False)
         if self._run_active():
             self._pending.set()
@@ -230,26 +232,38 @@ class Coordinator:
         return (True, False)
 
     def resume_sync(self) -> tuple[bool, bool]:
-        """Explicitly clear the portal pause and start a fresh run."""
+        """Explicitly clear the portal pause and continue synchronization."""
         if self._run_active() or not self._ledger.get_runtime(PORTAL_PAUSE_KEY):
             return (False, False)
         self._ledger.set_runtime(PORTAL_PAUSE_KEY, "")
         return self.run_now("manual")
+
+    def start_csv_import(self, data: bytes) -> bool:
+        """Queue a local import without touching the Ergon portal."""
+        if self._run_active():
+            return False
+        self._run_task = asyncio.get_running_loop().create_task(
+            self.run_once("csv_import", csv_data=data)
+        )
+        return True
 
     def _run_active(self) -> bool:
         return self._run_lock.locked() or (
             self._run_task is not None and not self._run_task.done()
         )
 
-    async def run_once(self, reason: Reason) -> RunSummary:
+    async def run_once(self, reason: Reason, *, csv_data: bytes | None = None) -> RunSummary:
         """Perform one full synchronization cycle, serialized."""
 
         logger.info("Sync run starting (reason: %s).", reason)
         async with self._run_lock:
             paused_error = self._ledger.get_runtime(PORTAL_PAUSE_KEY)
-            if reason != "republish" and paused_error:
+            if reason not in {"republish", "csv_import"} and paused_error:
                 return RunSummary(reason, 0, 0, 0, 0, 0, errors=(paused_error,))
-            summary = await self._run(reason)
+            if reason == "csv_import":
+                summary = await self._import_csv(csv_data or b"")
+            else:
+                summary = await self._run(reason)
             self._last_run = summary
             if summary.errors:
                 self._last_error = summary.errors[-1]
@@ -271,6 +285,30 @@ class Coordinator:
                 for error in summary.errors:
                     logger.warning("Sync error: %s", error)
             return summary
+
+    async def _import_csv(self, data: bytes) -> RunSummary:
+        self._restore_backfill_scope()
+        errors: list[str] = []
+        imported = 0
+        if self._account_id is None:
+            errors.append("A single Ergon account must be known before importing a CSV.")
+        else:
+            try:
+                readings = await asyncio.to_thread(parse_nem12, data, self._account_id)
+            except Nem12Error as error:
+                errors.append(str(error))
+            else:
+                result = self._ledger.upsert_readings(readings, preserve_existing=True)
+                imported = result.new
+                saved_tariffs = self._ledger.distinct_tariffs(self._account_id)
+                self._tariffs = tuple(dict.fromkeys((*self._tariffs, *saved_tariffs)))
+                try:
+                    # Replaying the same file can recover a previously failed HA import.
+                    await self._publish(errors, min(reading.interval_start for reading in readings))
+                except ErgonError:
+                    pass  # _publish records the Home Assistant failure.
+                logger.info("NEM12 CSV: %d added, %d already saved.", imported, result.unchanged)
+        return RunSummary("csv_import", 0, imported, 0, 0, 0, errors=tuple(errors))
 
     async def serve(self, stop: asyncio.Event) -> None:
         """Jittered startup run, then poll until stopped, honoring coalescing."""
@@ -336,6 +374,22 @@ class Coordinator:
                 readings_corrected=0,
                 backfill_days_processed=0,
                 backfill_days_failed=0,
+                errors=tuple(errors),
+                gaps=self._report_gaps(),
+            )
+
+        saved_batch = self._ledger.get_runtime(BACKFILL_RESUME_DAYS)
+        if saved_batch:
+            self._restore_backfill_scope()
+            days = [date.fromisoformat(value) for value in saved_batch.split()]
+            processed, failed = await self._backfill_batch(errors, resume_days=days)
+            return RunSummary(
+                reason=reason,
+                rates_changed=0,
+                readings_new=0,
+                readings_corrected=0,
+                backfill_days_processed=processed,
+                backfill_days_failed=failed,
                 errors=tuple(errors),
                 gaps=self._report_gaps(),
             )
@@ -613,33 +667,50 @@ class Coordinator:
             return self._current_supply_period_start()
         return self._settings.supply_start_date
 
-    async def _backfill_batch(self, errors: list[str]) -> tuple[int, int]:
-        today = self._today_brisbane()
-        start = today - timedelta(days=self._settings.initial_history_days)
-        pending = self._ledger.pending_backfill(start, today, include_older_refreshes=True)
-        batch = sorted(pending, reverse=True)[: self._settings.backfill_batch_days]
-        if batch:
-            logger.info(
-                "Backfill: %d days pending, processing newest %d (%s .. %s).",
-                len(pending),
-                len(batch),
-                batch[0].isoformat(),
-                batch[-1].isoformat(),
-            )
+    async def _backfill_batch(
+        self, errors: list[str], *, resume_days: list[date] | None = None
+    ) -> tuple[int, int]:
+        if resume_days:
+            pending = set(self._ledger.pending_backfill(
+                min(resume_days), max(resume_days) + timedelta(days=1)
+            ))
+            batch = [day for day in resume_days if day in pending]
+            if batch:
+                logger.info("Resuming interrupted backfill at %s.", batch[0].isoformat())
         else:
-            logger.info("Backfill: no pending days.")
-        processed = 0
-        failed = 0
-        for day in batch:
-            if not await self._process_backfill_day(day, errors):
-                failed += 1
-                logger.warning(
-                    "Backfill day %s failed; stopping the remaining batch.",
-                    day.isoformat(),
+            today = self._today_brisbane()
+            start = today - timedelta(days=self._settings.initial_history_days)
+            pending_days = self._ledger.pending_backfill(start, today, include_older_refreshes=True)
+            batch = sorted(pending_days, reverse=True)[: self._settings.backfill_batch_days]
+            if batch:
+                logger.info(
+                    "Backfill: %d days pending, processing newest %d (%s .. %s).",
+                    len(pending_days),
+                    len(batch),
+                    batch[0].isoformat(),
+                    batch[-1].isoformat(),
                 )
-                break  # stop the remaining batch after a failure
-            processed += 1
-        return processed, failed
+            else:
+                logger.info("Backfill: no pending days.")
+        for index, day in enumerate(batch):
+            try:
+                if await self._process_backfill_day(day, errors):
+                    continue
+            except AuthenticationError as error:
+                remaining = " ".join(value.isoformat() for value in batch[index:])
+                self._record_portal_error(error, errors, backfill_remaining=remaining)
+            else:
+                if resume_days:
+                    remaining = " ".join(value.isoformat() for value in batch[index:])
+                    self._ledger.set_runtime(BACKFILL_RESUME_DAYS, remaining)
+            logger.warning(
+                "Backfill day %s failed; stopping the remaining batch.",
+                day.isoformat(),
+            )
+            return index, 1
+        if resume_days:
+            self._ledger.set_runtime(BACKFILL_RESUME_DAYS, "")
+        return len(batch), 0
 
     async def _process_backfill_day(self, day: date, errors: list[str]) -> bool:
         refresh_token = self._ledger.backfill_refresh_token(day)
@@ -712,9 +783,8 @@ class Coordinator:
         while True:
             try:
                 return await self._ergon.fetch_day(day)
-            except AuthenticationError as error:
-                self._record_portal_error(error, errors)
-                return None
+            except AuthenticationError:
+                raise
             except ErgonError as error:
                 if not error.retryable or attempt >= self._settings.retry_limit:
                     errors.append(self._sanitize(error))
@@ -934,6 +1004,17 @@ class Coordinator:
                 seen.setdefault(reading.tariff, None)
             self._tariffs = tuple(seen)
 
+    def _restore_backfill_scope(self) -> None:
+        if self._account_id is None:
+            self._account_id = self._ledger.any_account_id()
+        saved_rates = self._ledger.rate_scope(self._account_id)
+        if saved_rates is not None:
+            self._account_id, saved_tariffs = saved_rates
+            if not self._tariffs:
+                self._tariffs = saved_tariffs
+        elif self._account_id is not None and not self._tariffs:
+            self._tariffs = self._ledger.distinct_tariffs(self._account_id)
+
     def _report_gaps(self) -> tuple[str, ...]:
         if self._account_id is None:
             return ()
@@ -957,11 +1038,16 @@ class Coordinator:
     def _today_brisbane(self) -> date:
         return self._now_func().astimezone(BRISBANE).date()
 
-    def _record_portal_error(self, error: ErgonError, errors: list[str]) -> None:
+    def _record_portal_error(
+        self, error: ErgonError, errors: list[str], *, backfill_remaining: str | None = None
+    ) -> None:
         message = self._sanitize(error)
         errors.append(message)
         if isinstance(error, AuthenticationError):
-            self._ledger.set_runtime(PORTAL_PAUSE_KEY, message)
+            values = {PORTAL_PAUSE_KEY: message}
+            if backfill_remaining is not None:
+                values[BACKFILL_RESUME_DAYS] = backfill_remaining
+            self._ledger.set_runtime_values(values)
             self._pending.clear()
 
     @staticmethod

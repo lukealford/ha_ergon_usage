@@ -115,6 +115,18 @@ sync timestamp, and sync progress. The same data is served sanitized at
 `/api/status`; credentials and tokens are never included and are redacted from
 all log output.
 
+## Importing historical usage from CSV
+
+Once the add-on knows your Ergon account, open **Maintenance** on the
+dashboard, choose that account's Ergon NEM12 CSV, and select **Import CSV**.
+The importer maps E1 to Tariff 11 and E2 to Tariff 33, then sums the meter
+intervals into Brisbane hourly readings. It adds missing hours to the existing
+history, keeps saved values on overlap, and republishes the affected Home
+Assistant statistics. It can run while portal sync is paused.
+
+The upload accepts one site's NEM12 file up to 8 MiB. NEM13 exports contain
+cumulative readings and cannot supply hourly history.
+
 ## Troubleshooting
 
 Failures surface as sanitized error categories:
@@ -130,7 +142,8 @@ stored in `/data/ergon_usage.sqlite3`; removing the add-on's data resets state.
 An authentication error pauses Ergon synchronization across restarts.
 Pending history stays queued. If Ergon reports a lockout, wait for the
 lockout to end and confirm you can sign in to Ergon. Then select **Resume
-sync** on the add-on dashboard.
+sync** on the add-on dashboard. If the pause interrupted backfill, the add-on
+continues that batch from the interrupted day before the next regular sync.
 
 Portal access warnings log the sync stage, the detected signal, and the HTTP
 status when available. This records what the add-on observed without exposing
