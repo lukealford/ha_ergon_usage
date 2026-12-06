@@ -150,7 +150,9 @@ class FakePage:
             parts = selector.split(", ")
             matched = sum(1 for part in parts if part in self.visible_selectors)
             return FakePage._Locator(1 if matched else 0)
-        return FakePage._Locator(1 if selector in self.visible_selectors else 0)
+        return FakePage._Locator(
+            1 if selector.removesuffix(":visible") in self.visible_selectors else 0
+        )
 
     class _HeadingLocator:
         """Locator for heading tags; yields headings found in page_html."""
@@ -559,6 +561,34 @@ class TestFetchRolling:
 
 
 class TestLogin:
+    @pytest.mark.asyncio
+    async def test_landing_wait_finds_visible_dashboard_when_first_link_is_hidden(self, monkeypatch):
+        scenario = Scenario()
+        scenario.usage_responses = [usage_json_response()]
+        original_wait = FakePage.wait_for_selector
+
+        async def wait_for_selector(page, selector, timeout=None):
+            if page.url == LOGIN_URL and "/portal/A-" in selector:
+                if 'a[href*="/portal/A-"]:visible' not in selector:
+                    raise FakeTimeoutError("first matching account link is hidden")
+                page.visible_selectors.add('a[href*="/portal/A-"]')
+            return await original_wait(page, selector, timeout=timeout)
+
+        monkeypatch.setattr(FakePage, "wait_for_selector", wait_for_selector)
+        await make_client(scenario).fetch_rolling()
+        assert 'click:button[type="submit"]' not in scenario.navigations
+
+    @pytest.mark.asyncio
+    async def test_landing_verification_prompt_takes_precedence_over_account_link(self):
+        scenario = Scenario()
+        scenario.page_html = (
+            '<a href="/portal/A-TEST123">Account</a>'
+            '<button id="amzn-captcha-verify-button">Begin</button>'
+        )
+        with pytest.raises(AuthenticationError, match="requires browser verification"):
+            await make_client(scenario).fetch_rolling()
+        assert scenario.navigations == [LOGIN_URL]
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("appears_late", [False, True])
     async def test_landing_offer_is_closed_before_restored_dashboard_check(

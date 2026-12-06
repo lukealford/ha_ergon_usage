@@ -115,10 +115,15 @@ SUBMIT_SELECTORS = (
     'input[type="submit"]',
 )
 _ACCOUNT_LINK = 'a[href*="/portal/A-"]'
+_VISIBLE_ACCOUNT_LINK = f"{_ACCOUNT_LINK}:visible"
+_LANDING_SIGN_IN_VIEW = ", ".join(
+    f"{selector}:visible" for selector in (*EMAIL_SELECTORS, _ACCOUNT_LINK)
+)
 _VERIFICATION_BUTTON_ID = "amzn-captcha-verify-button"
 _LOCKOUT_MESSAGE = "Your account has been locked"
 _POST_SIGN_IN_VIEW = (
-    f'{_ACCOUNT_LINK}, #{_VERIFICATION_BUTTON_ID}, :text-matches("{_LOCKOUT_MESSAGE}", "i")'
+    f"{_VISIBLE_ACCOUNT_LINK}, #{_VERIFICATION_BUTTON_ID}:visible, "
+    f':text-matches("{_LOCKOUT_MESSAGE}", "i"):visible'
 )
 
 
@@ -698,12 +703,13 @@ class _AuthenticatedRun:
         # inputs), so a generic "input" wait would mislead.
         await self._wait_for_sign_in_view(
             page,
-            ", ".join((*EMAIL_SELECTORS, _ACCOUNT_LINK)),
+            _LANDING_SIGN_IN_VIEW,
             "Ergon showed neither the sign-in form nor the account dashboard before sign-in.",
             checkpoint="before_submit",
             timeout=LOGIN_WAIT_MS,
         )
-        if await page.locator(_ACCOUNT_LINK).count() > 0:
+        _check_portal_access(page.url, self._sign_in_stage, html=await page.content())
+        if await page.locator(_VISIBLE_ACCOUNT_LINK).count() > 0:
             # Session restored; no login needed.
             return
         email_selector = await _first_visible(page, EMAIL_SELECTORS)
@@ -722,7 +728,7 @@ class _AuthenticatedRun:
             timeout=POST_SIGN_IN_WAIT_MS,
         )
         html = await page.content()
-        dashboard_found = await page.locator(_ACCOUNT_LINK).count() > 0
+        dashboard_found = await page.locator(_VISIBLE_ACCOUNT_LINK).count() > 0
         if not dashboard_found:
             _log_sign_in_page(self._sign_in_stage, "after_submit", page.url, html)
         _check_portal_access(page.url, self._sign_in_stage, html=html)
