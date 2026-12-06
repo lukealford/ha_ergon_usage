@@ -199,7 +199,7 @@ class Coordinator:
             return []
         today = self._today_brisbane()
         start = today - timedelta(days=self._settings.initial_history_days)
-        return self._ledger.pending_backfill(start, today)
+        return self._ledger.pending_backfill(start, today, include_older_refreshes=True)
 
     def request_run(self, reason: str) -> bool:
         """Request a run; return False when a run is active (coalesced)."""
@@ -460,7 +460,7 @@ class Coordinator:
         return upsert
 
     def reset_backfill(self, days: int) -> int:
-        """Clear backfill completion markers for the last ``days`` days."""
+        """Request fresh backfill readings for the last ``days`` days."""
 
         if not isinstance(days, int) or isinstance(days, bool) or days < 1:
             raise ValueError("days must be a positive integer.")
@@ -616,7 +616,7 @@ class Coordinator:
     async def _backfill_batch(self, errors: list[str]) -> tuple[int, int]:
         today = self._today_brisbane()
         start = today - timedelta(days=self._settings.initial_history_days)
-        pending = self._ledger.pending_backfill(start, today)
+        pending = self._ledger.pending_backfill(start, today, include_older_refreshes=True)
         batch = sorted(pending, reverse=True)[: self._settings.backfill_batch_days]
         if batch:
             logger.info(
@@ -642,6 +642,16 @@ class Coordinator:
         return processed, failed
 
     async def _process_backfill_day(self, day: date, errors: list[str]) -> bool:
+        refresh_token = self._ledger.backfill_refresh_token(day)
+        day_start = datetime.combine(day, time.min, tzinfo=BRISBANE)
+        if (
+            refresh_token is None
+            and self._account_id is not None
+            and self._ledger.has_complete_day(self._account_id, self._tariffs, day_start)
+        ):
+            logger.info("Backfill %s: using complete saved readings.", day.isoformat())
+            return await self._publish_backfill_day(day, errors, day_start, refresh_token)
+
         # Rates and the rolling window already loaded pages; every Ergon page
         # load is preceded by the configured inter-request delay.
         await self._inter_request_delay()
@@ -663,7 +673,9 @@ class Coordinator:
             # the chart failed to render.  Do NOT complete the day — record
             # the empty attempt and leave it pending so a later batch
             # retries; after the attempt limit it is marked complete.
-            attempts = self._ledger.record_empty_backfill(day)
+            attempts = self._ledger.record_empty_backfill(day, refresh_token=refresh_token)
+            if attempts is None:
+                return True
             if attempts >= EMPTY_DAY_ATTEMPT_LIMIT:
                 logger.warning(
                     "Backfill %s: empty after %d attempts; marking complete.",
@@ -678,14 +690,21 @@ class Coordinator:
                     EMPTY_DAY_ATTEMPT_LIMIT,
                 )
             return True
+        return await self._publish_backfill_day(
+            day, errors, upsert.earliest_changed, refresh_token
+        )
+
+    async def _publish_backfill_day(
+        self, day: date, errors: list[str], earliest: datetime | None, refresh_token: str | None
+    ) -> bool:
         try:
-            await self._publish(errors, upsert.earliest_changed)
+            await self._publish(errors, earliest)
         except ErgonError:
             # Errors are already recorded by _import; the day's checkpoint is
             # written only after Home Assistant acknowledges every import.
             return False
-        self._ledger.complete_backfill(day)
-        logger.info("Backfill day %s complete.", day.isoformat())
+        if self._ledger.complete_backfill(day, refresh_token=refresh_token):
+            logger.info("Backfill day %s complete.", day.isoformat())
         return True
 
     async def _fetch_day(self, day: date, errors: list[str]) -> FetchResult | None:

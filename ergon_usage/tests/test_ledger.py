@@ -245,6 +245,45 @@ def test_backfill_checkpoint_and_import_progress_resume_after_reopening(ledger, 
         reopened.close()
 
 
+def test_saved_day_requires_an_exact_hourly_reading_for_each_tariff(ledger):
+    ledger.upsert_readings([reading(hour, "0") for hour in range(24)])
+    assert ledger.has_complete_day(ACCOUNT, (TARIFF,), START)
+
+    other_tariff = "Tariff 33"
+    ledger.upsert_readings([
+        UsageReading(ACCOUNT, other_tariff, START + timedelta(hours=hour), Decimal("0"))
+        for hour in range(1, 25)
+    ])
+    assert not ledger.has_complete_day(ACCOUNT, (TARIFF, other_tariff), START)
+
+
+def test_newer_backfill_reset_survives_stale_completion_and_reopening(tmp_path):
+    path = tmp_path / "ergon_usage.sqlite3"
+    day = date(2026, 9, 2)
+    end = day + timedelta(days=1)
+    ledger = Ledger.open(path)
+    try:
+        ledger.reset_backfill(day, end)
+        first_token = ledger.backfill_refresh_token(day)
+        ledger.reset_backfill(day, end)
+        second_token = ledger.backfill_refresh_token(day)
+        assert first_token and second_token and first_token != second_token
+        assert not ledger.complete_backfill(day, refresh_token=first_token)
+        assert ledger.record_empty_backfill(day, refresh_token=first_token) is None
+    finally:
+        ledger.close()
+
+    reopened = Ledger.open(path)
+    try:
+        assert reopened.pending_backfill(day, end) == [day]
+        assert reopened.backfill_refresh_token(day) == second_token
+        assert reopened.complete_backfill(day, refresh_token=second_token)
+        assert reopened.pending_backfill(day, end) == []
+        assert reopened.backfill_refresh_token(day) is None
+    finally:
+        reopened.close()
+
+
 def test_forward_models_are_frozen_and_validate_utc_datetimes_and_decimal_money():
     period = RatePeriod(
         ACCOUNT,

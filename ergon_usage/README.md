@@ -18,6 +18,8 @@ sync status — never your credentials.
   `ergon:<tariff>` and per-tariff cost statistics named `ergon:<tariff>_cost`.
 - Performs a one-time historical backfill (up to 365 days) in bounded batches,
   starting with the newest pending day and resuming across restarts.
+  Reuses saved days with all 24 hourly readings for each tracked tariff.
+  **Reset backfill** queues days for a fresh portal fetch even if readings are saved.
 - Re-syncs every `poll_interval_hours` to pick up fresh rolling usage.
 - Refreshes saved tariff rates once per Brisbane day. If a refresh fails
   without pausing portal access, the add-on keeps using the saved rates

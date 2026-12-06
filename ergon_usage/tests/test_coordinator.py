@@ -101,7 +101,12 @@ class FakeErgon:
 
     async def fetch_rolling(self) -> FetchResult:
         self.calls.append("rolling")
-        readings = [r for day in self.days[-3:] for r in self.readings_for(day)]
+        readings = [
+            reading
+            for day in self.days[-3:]
+            if day not in self.empty_days
+            for reading in self.readings_for(day)
+        ]
         return FetchResult(ACCOUNT, tuple(readings), "structured")
 
     async def fetch_day(self, day: date) -> FetchResult:
@@ -211,6 +216,48 @@ def backfill_start(ergon: FakeErgon, days: int) -> date:
 
 def local_interval(day: date, hour: int) -> datetime:
     return datetime(day.year, day.month, day.day, hour, tzinfo=BRISBANE).astimezone(UTC)
+
+
+@pytest.mark.asyncio
+async def test_backfill_fetches_partial_days_and_reuses_complete_days(ledger, ergon, ha):
+    complete_day = ergon.today - timedelta(days=1)
+    partial_day = ergon.today - timedelta(days=2)
+    ledger.upsert_readings(ergon.readings_for(complete_day))
+    ledger.upsert_readings(ergon.readings_for(partial_day)[:23])
+    # A separate account's reading for the missing hour does not complete this day.
+    ledger.upsert_readings([
+        UsageReading("A-OTHER", TARIFF, local_interval(partial_day, 23), Decimal("0")),
+    ])
+
+    async def empty_rolling():
+        return FetchResult(ACCOUNT, (), "structured")
+
+    ergon.fetch_rolling = empty_rolling
+    coordinator, _ = make_recording_coordinator(
+        FakeSettings(initial_history_days=2), ledger, ergon, ha
+    )
+    await coordinator.run_once("startup")
+
+    assert ergon.requested_days == [partial_day]
+    assert ledger.pending_backfill(partial_day, ergon.today) == []
+
+
+@pytest.mark.asyncio
+async def test_reset_backfill_forces_saved_day_after_restarting_coordinator(ledger, ergon, ha):
+    day = ergon.today - timedelta(days=1)
+    older_day = day - timedelta(days=1)
+    ledger.upsert_readings(ergon.readings_for(day))
+    ledger.complete_backfill(day)
+    settings = FakeSettings(initial_history_days=1)
+    coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    assert coordinator.reset_backfill(2) == 1
+
+    restarted, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    await restarted.run_once("startup")
+    await restarted.run_once("scheduled")
+
+    assert ergon.requested_days == [day, older_day]
+    assert ledger.pending_backfill(older_day, ergon.today) == []
 
 
 @pytest.mark.asyncio
@@ -348,9 +395,9 @@ async def test_backfill_runs_newest_first_batch_and_checkpoints(ledger, ergon, h
     settings = FakeSettings(initial_history_days=365)
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
     summary = await coordinator.run_once("startup")
-    assert len(ergon.requested_days) == 30
+    # The rolling fetch already supplied the newest three days.
     assert ergon.requested_days == [
-        ergon.today - timedelta(days=offset) for offset in range(1, 31)
+        ergon.today - timedelta(days=offset) for offset in range(4, 31)
     ]
     assert len(ledger.pending_backfill(backfill_start(ergon, 365), ergon.today)) == 335
     assert summary.backfill_days_processed == 30
@@ -557,6 +604,7 @@ async def test_supply_allocated_once_per_date_from_next_midnight(ledger, ergon, 
 @pytest.mark.asyncio
 async def test_delay_applied_before_each_backfill_day_fetch(ledger, ergon, ha):
     coordinator, delays = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     await coordinator.run_once("startup")
     # One delay before rolling + one before each of the 3 backfill day fetches.
     assert delays.count(1.0) == 4
@@ -566,6 +614,7 @@ async def test_delay_applied_before_each_backfill_day_fetch(ledger, ergon, ha):
 async def test_transient_retry_backs_off_then_completes(ledger, ergon, ha):
     settings = FakeSettings(retry_limit=2)
     coordinator, delays = make_recording_coordinator(settings, ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     failing_day = ergon.today - timedelta(days=3)
     ergon.day_failures[failing_day] = [ExtractionError()]
     summary = await coordinator.run_once("startup")
@@ -579,9 +628,8 @@ async def test_transient_retry_backs_off_then_completes(ledger, ergon, ha):
 async def test_retry_exhaustion_stops_batch_and_retains_days(ledger, ergon, ha):
     settings = FakeSettings(retry_limit=1)
     coordinator, delays = make_recording_coordinator(settings, ledger, ergon, ha)
-    # Backfill pending range is [today - 3, today); yesterday is the newest.
-    # The rolling window already covered today-3..today, but backfill days
-    # are only marked complete via complete_backfill, so today-3 is pending.
+    coordinator.reset_backfill(3)
+    # Yesterday is the newest day in the requested refresh.
     failing_day = ergon.today - timedelta(days=1)
     ergon.day_failures[failing_day] = [_ALWAYS]
     summary = await coordinator.run_once("startup")
@@ -602,6 +650,7 @@ async def test_retry_exhaustion_stops_batch_and_retains_days(ledger, ergon, ha):
 @pytest.mark.asyncio
 async def test_authentication_error_stops_without_retry(ledger, ergon, ha):
     coordinator, delays = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     failing_day = ergon.today - timedelta(days=1)
     ergon.day_failures[failing_day] = [AuthenticationError()]
     summary = await coordinator.run_once("startup")

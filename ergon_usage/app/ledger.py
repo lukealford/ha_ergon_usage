@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
 from typing import Iterator, Sequence
+from uuid import uuid4
 
 from .models import CostComponent, RatePeriod, StatisticPoint, TariffRate, UsageReading
 from .normalize import effective_supply_boundary, effective_usage_boundary
@@ -116,6 +117,10 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS backfill_days (
                 day TEXT PRIMARY KEY,
                 completed_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS backfill_refreshes (
+                day TEXT PRIMARY KEY,
+                token TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS empty_backfill_attempts (
                 day TEXT PRIMARY KEY,
@@ -514,7 +519,7 @@ class Ledger:
                     (statistic_id, _timestamp(through)),
                 )
 
-    def pending_backfill(self, start: date, end: date) -> list[date]:
+    def pending_backfill(self, start: date, end: date, *, include_older_refreshes: bool = False) -> list[date]:
         start = _require_day(start, "start")
         end = _require_day(end, "end")
         if end < start:
@@ -526,6 +531,14 @@ class Ledger:
             )
         }
         pending: list[date] = []
+        if include_older_refreshes:
+            pending.extend(
+                date.fromisoformat(row["day"])
+                for row in self._connection.execute(
+                    "SELECT day FROM backfill_refreshes WHERE day < ? ORDER BY day",
+                    (start.isoformat(),),
+                )
+            )
         day = start
         while day < end:
             if day not in completed:
@@ -533,28 +546,69 @@ class Ledger:
             day = date.fromordinal(day.toordinal() + 1)
         return pending
 
-    def complete_backfill(self, day: date) -> None:
+    def has_complete_day(
+        self, account_id: str, tariffs: Sequence[str], start: datetime
+    ) -> bool:
+        """Check that each tracked tariff has a reading at every hourly boundary."""
+        if not tariffs:
+            return False
+        expected = {_timestamp(start + timedelta(hours=hour)) for hour in range(24)}
+        start_timestamp = _timestamp(start)
+        end = _timestamp(start + timedelta(days=1))
+        for tariff in tariffs:
+            rows = self._connection.execute(
+                """
+                SELECT interval_start FROM readings
+                WHERE account_id = ? AND tariff = ? AND interval_start >= ?
+                AND interval_start < ?
+                """,
+                (account_id, tariff, start_timestamp, end),
+            )
+            if not expected.issubset(row["interval_start"] for row in rows):
+                return False
+        return True
+
+    def backfill_refresh_token(self, day: date) -> str | None:
+        day = _require_day(day, "day")
+        row = self._connection.execute(
+            "SELECT token FROM backfill_refreshes WHERE day = ?", (day.isoformat(),)
+        ).fetchone()
+        return str(row["token"]) if row is not None else None
+
+    def complete_backfill(self, day: date, *, refresh_token: str | None = None) -> bool:
         day = _require_day(day, "day")
         with self._transaction():
-            self._connection.execute(
-                """
-                INSERT INTO backfill_days (day, completed_at) VALUES (?, ?)
-                ON CONFLICT(day) DO NOTHING
-                """,
-                (day.isoformat(), datetime.now(timezone.utc).isoformat()),
-            )
+            if self.backfill_refresh_token(day) != refresh_token:
+                return False
+            self._checkpoint_backfill(day)
+        return True
 
-    def record_empty_backfill(self, day: date) -> int:
+    def _checkpoint_backfill(self, day: date) -> None:
+        self._connection.execute(
+            """
+            INSERT INTO backfill_days (day, completed_at) VALUES (?, ?)
+            ON CONFLICT(day) DO NOTHING
+            """,
+            (day.isoformat(), datetime.now(timezone.utc).isoformat()),
+        )
+        self._connection.execute(
+            "DELETE FROM backfill_refreshes WHERE day = ?", (day.isoformat(),)
+        )
+
+    def record_empty_backfill(self, day: date, *, refresh_token: str | None = None) -> int | None:
         """Count one more empty-fetch for a day; return the attempt count.
 
         An empty backfill fetch is NOT completed: the day stays pending so a
         later batch retries it (Ergon data lag, or a chart render failure on
         low-memory hosts).  After EMPTY_DAY_ATTEMPT_LIMIT attempts the day is
         marked complete to stop endless retries of genuinely empty days.
+        Return None if a newer refresh request superseded the fetch.
         """
 
         day = _require_day(day, "day")
         with self._transaction():
+            if self.backfill_refresh_token(day) != refresh_token:
+                return None
             self._connection.execute(
                 """
                 INSERT INTO empty_backfill_attempts (day, attempts, last_at)
@@ -568,13 +622,13 @@ class Ledger:
                 "SELECT attempts FROM empty_backfill_attempts WHERE day = ?",
                 (day.isoformat(),),
             ).fetchone()
-        attempts = int(row["attempts"])
-        if attempts >= EMPTY_DAY_ATTEMPT_LIMIT:
-            self.complete_backfill(day)
+            attempts = int(row["attempts"])
+            if attempts >= EMPTY_DAY_ATTEMPT_LIMIT:
+                self._checkpoint_backfill(day)
         return attempts
 
     def reset_backfill(self, start: date, end: date) -> int:
-        """Clear backfill completion markers (and empty attempts) in a range.
+        """Request fresh portal readings and clear backfill markers in a range.
 
         Readings, rates, costs, and import checkpoints are untouched: only
         the 'this day is done' bookkeeping is cleared, so the next runs
@@ -585,6 +639,7 @@ class Ledger:
         end = _require_day(end, "end")
         if end < start:
             raise ValueError("end must not precede start.")
+        token = uuid4().hex
         with self._transaction():
             cursor = self._connection.execute(
                 """
@@ -600,6 +655,16 @@ class Ledger:
                 WHERE day >= ? AND day < ?
                 """,
                 (start.isoformat(), end.isoformat()),
+            )
+            self._connection.executemany(
+                """
+                INSERT INTO backfill_refreshes (day, token) VALUES (?, ?)
+                ON CONFLICT(day) DO UPDATE SET token = excluded.token
+                """,
+                (
+                    ((start + timedelta(days=offset)).isoformat(), token)
+                    for offset in range((end - start).days)
+                ),
             )
         return cleared
 
