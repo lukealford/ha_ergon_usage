@@ -19,7 +19,7 @@ from typing import Awaitable, Callable, Literal
 
 from .config import Settings
 from .costs import calculate_costs, cost_statistic_points
-from .ergon import ErgonClient, FetchResult
+from .ergon import ROLLING_COMPLETED_DAYS, ErgonClient, FetchResult
 from .errors import AuthenticationError, ErgonError
 from .home_assistant import HomeAssistantClient, StatisticMetadata
 from .ledger import EMPTY_DAY_ATTEMPT_LIMIT, Ledger
@@ -44,6 +44,7 @@ STARTUP_JITTER_MIN_SECONDS = 5
 STARTUP_JITTER_MAX_SECONDS = 60
 PORTAL_PAUSE_KEY = "portal_sync_paused"
 BACKFILL_RESUME_DAYS = "backfill_resume_days"
+CSV_HISTORY_ACCOUNT = "csv_history_account"
 RATES_LAST_FETCH_DATE = "rates_last_fetch_date"
 RATES_LAST_FAILED_REFRESH_DATE = "rates_last_failed_refresh_date"
 
@@ -95,6 +96,7 @@ class CoordinatorStatus:
     last_run: RunSummary | None
     error: str | None
     gaps: tuple[str, ...]
+    history_imported: bool = False
 
 
 class Coordinator:
@@ -190,17 +192,23 @@ class Coordinator:
             last_run=self._last_run,
             error=paused_error or self._last_error,
             gaps=self._last_run.gaps if self._last_run else (),
+            history_imported=self._has_imported_history(),
         )
 
     def _last_observed(self, account_id: str, tariff: str) -> datetime:
         periods = self._ledger.rate_periods(account_id, tariff)
         return max(period.usage_effective_at for period in periods)
 
-    def _pending_backfill(self) -> list:
-        if self._account_id is None:
-            return []
+    def _has_imported_history(self) -> bool:
+        imported_account = self._ledger.get_runtime(CSV_HISTORY_ACCOUNT)
+        return imported_account is not None and imported_account == (
+            self._account_id or self._ledger.any_account_id()
+        )
+
+    def _pending_backfill(self) -> list[date]:
         today = self._today_brisbane()
-        start = today - timedelta(days=self._settings.initial_history_days)
+        recent_days = min(self._settings.initial_history_days, ROLLING_COMPLETED_DAYS)
+        start = today - timedelta(days=recent_days) if self._has_imported_history() else today
         return self._ledger.pending_backfill(start, today, include_older_refreshes=True)
 
     def request_run(self, reason: str) -> bool:
@@ -307,6 +315,8 @@ class Coordinator:
                     await self._publish(errors, min(reading.interval_start for reading in readings))
                 except ErgonError:
                     pass  # _publish records the Home Assistant failure.
+                else:
+                    self._ledger.set_runtime(CSV_HISTORY_ACCOUNT, self._account_id)
                 logger.info("NEM12 CSV: %d added, %d already saved.", imported, result.unchanged)
         return RunSummary("csv_import", 0, imported, 0, 0, 0, errors=tuple(errors))
 
@@ -381,18 +391,22 @@ class Coordinator:
         saved_batch = self._ledger.get_runtime(BACKFILL_RESUME_DAYS)
         if saved_batch:
             self._restore_backfill_scope()
+            pending = set(self._pending_backfill())
             days = [date.fromisoformat(value) for value in saved_batch.split()]
-            processed, failed = await self._backfill_batch(errors, resume_days=days)
-            return RunSummary(
-                reason=reason,
-                rates_changed=0,
-                readings_new=0,
-                readings_corrected=0,
-                backfill_days_processed=processed,
-                backfill_days_failed=failed,
-                errors=tuple(errors),
-                gaps=self._report_gaps(),
-            )
+            remaining = [day for day in days if day in pending]
+            if remaining:
+                processed, failed = await self._backfill_batch(errors, resume_days=remaining)
+                return RunSummary(
+                    reason=reason,
+                    rates_changed=0,
+                    readings_new=0,
+                    readings_corrected=0,
+                    backfill_days_processed=processed,
+                    backfill_days_failed=failed,
+                    errors=tuple(errors),
+                    gaps=self._report_gaps(),
+                )
+            self._ledger.set_runtime(BACKFILL_RESUME_DAYS, "")
 
         rates = await self._fetch_rates_if_due(errors)
         rate_result = None
@@ -671,16 +685,10 @@ class Coordinator:
         self, errors: list[str], *, resume_days: list[date] | None = None
     ) -> tuple[int, int]:
         if resume_days:
-            pending = set(self._ledger.pending_backfill(
-                min(resume_days), max(resume_days) + timedelta(days=1)
-            ))
-            batch = [day for day in resume_days if day in pending]
-            if batch:
-                logger.info("Resuming interrupted backfill at %s.", batch[0].isoformat())
+            batch = resume_days
+            logger.info("Resuming interrupted backfill at %s.", batch[0].isoformat())
         else:
-            today = self._today_brisbane()
-            start = today - timedelta(days=self._settings.initial_history_days)
-            pending_days = self._ledger.pending_backfill(start, today, include_older_refreshes=True)
+            pending_days = self._pending_backfill()
             batch = sorted(pending_days, reverse=True)[: self._settings.backfill_batch_days]
             if batch:
                 logger.info(

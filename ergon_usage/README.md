@@ -16,11 +16,14 @@ sync status — never your credentials.
   supply price.
 - Imports hourly energy usage per tariff as Home Assistant statistics named
   `ergon:<tariff>` and per-tariff cost statistics named `ergon:<tariff>_cost`.
-- Performs a one-time historical backfill (up to 365 days) in bounded batches,
-  starting with the newest pending day and resuming across restarts.
-  Reuses saved days with all 24 hourly readings for each tracked tariff.
-  **Reset backfill** queues days for a fresh portal fetch even if readings are saved.
-- Re-syncs every `poll_interval_hours` to pick up fresh rolling usage.
+- Seeds historical usage from an Ergon NEM12 export.
+- Re-syncs every `poll_interval_hours` for today and the previous two Brisbane days.
+  After the first successful CSV import, automatic backfill can retry gaps in
+  those two completed days and reuses saved days with all 24 hourly readings
+  for each tracked tariff.
+- **Reset backfill** explicitly queues a fresh portal fetch for the selected
+  dates, including dates outside the recent window. These requests run in
+  bounded batches, newest first, and resume across restarts.
 - Refreshes saved tariff rates once per Brisbane day. If a refresh fails
   without pausing portal access, the add-on keeps using the saved rates
   until the next day.
@@ -50,8 +53,8 @@ add the local path as a repository instead.)
 | `ergon_email`           | email    | required | —       | Ergon portal login email (stored only in add-on config).    |
 | `ergon_password`        | password | required | —       | Ergon portal login password (stored only in add-on config). |
 | `poll_interval_hours`   | int      | 6–48     | 12      | Hours between rolling re-syncs.                             |
-| `initial_history_days`  | int      | 1–730    | 365     | Days of history fetched on first run.                       |
-| `backfill_batch_days`   | int      | 1–60     | 30      | Days per backfill batch per run.                            |
+| `initial_history_days`  | int      | 1–730    | 365     | Automatic gap-retry window after CSV import, capped at two completed days. |
+| `backfill_batch_days`   | int      | 1–60     | 30      | Days processed per backfill batch, including explicit refreshes. |
 | `request_delay_seconds` | int      | 0–60     | 3       | Delay between portal requests.                              |
 | `retry_limit`           | int      | 0–10     | 5       | Retries per failed portal request.                          |
 | `tariff_name_overrides` | str     | —        | `{}`     | JSON map of Ergon tariff names to friendly statistic names. |
@@ -82,11 +85,8 @@ rollover. Prefer `bill_day_of_month`.
 
 ## Safe first-run procedure (recommended)
 
-Before trusting the parser with a full year of history, validate it with a
-minimal first run:
-
-1. Configure credentials and set `initial_history_days: 1` and
-   `backfill_batch_days: 1`. Start the add-on.
+1. Configure credentials and start the add-on. The first sync fetches tariff
+   rates and recent usage.
 2. Confirm in the status panel: one `A-...` account, your expected tariffs, the
    displayed per-kWh and supply prices, 24 hourly values per tariff (allowing
    gaps the portal itself reports), and correct Brisbane timestamps.
@@ -95,10 +95,7 @@ minimal first run:
    (`Developer tools → Statistics`, or query `recorder/import_statistics` results).
 4. In **Energy Dashboard**, select each `ergon:*` energy statistic as a grid
    source and the matching `ergon:*_cost` statistic where costs are tracked.
-5. Once validated, change `initial_history_days: 365` and
-   `backfill_batch_days: 30` and restart the add-on once.
-
-This prevents an unverified parser from making hundreds of requests.
+5. Import an Ergon NEM12 export to seed history and enable recent gap retries.
 
 ## Cost boundaries
 
@@ -123,6 +120,9 @@ The importer maps E1 to Tariff 11 and E2 to Tariff 33, then sums the meter
 intervals into Brisbane hourly readings. It adds missing hours to the existing
 history, keeps saved values on overlap, and republishes the affected Home
 Assistant statistics. It can run while portal sync is paused.
+
+If you already uploaded an export in version 0.6.0, re-importing that file
+records the initial history import for this version. Saved hours are retained.
 
 The upload accepts one site's NEM12 file up to 8 MiB. NEM13 exports contain
 cumulative readings and cannot supply hourly history.

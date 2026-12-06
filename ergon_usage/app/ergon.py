@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 LOGIN_URL = "https://login.myaccount.ergonretail.com.au/"
 PORTAL_BASE = "https://myaccount.ergonretail.com.au/portal"
+ROLLING_COMPLETED_DAYS = 2
 USAGE_URL_TEMPLATE = PORTAL_BASE + "/{account}/tariff-metering/usage"
 TARIFF_URL_TEMPLATE = PORTAL_BASE + "/{account}/tariff-metering"
 
@@ -433,7 +434,7 @@ class ErgonClient:
         # rolling fetch uses a three-day window ending today.
         if day is None:
             today = datetime.now(ZoneInfo("Australia/Brisbane")).date()
-            start = today - timedelta(days=2)
+            start = today - timedelta(days=ROLLING_COMPLETED_DAYS)
             return USAGE_URL_TEMPLATE.format(account=account_id) + (
                 f"?periodDays=custom&startDate={start.strftime('%d/%m/%Y')}"
                 f"&endDate={today.strftime('%d/%m/%Y')}"

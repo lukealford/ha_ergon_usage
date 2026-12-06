@@ -249,11 +249,69 @@ async def test_csv_adds_missing_hours_and_publishes_while_portal_is_paused(ledge
 
 
 @pytest.mark.asyncio
+async def test_regular_sync_before_csv_import_only_fetches_rolling_usage(ledger, ergon, ha):
+    coordinator, _ = make_recording_coordinator(
+        FakeSettings(initial_history_days=365), ledger, ergon, ha
+    )
+
+    await coordinator.run_once("startup")
+
+    assert ergon.calls == ["rates", "rolling"]
+    assert coordinator.snapshot().history_imported is False
+    assert coordinator.snapshot().backfill_total == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_discards_an_old_automatic_backfill_queue(ledger, ergon, ha):
+    old_day = ergon.today - timedelta(days=7)
+    ledger.set_runtime("backfill_resume_days", old_day.isoformat())
+    ledger.set_runtime("portal_sync_paused", "Portal paused for verification.")
+    coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+
+    assert coordinator.resume_sync() == (True, False)
+    await coordinator._run_task
+
+    assert ergon.calls == ["rates", "rolling"]
+    assert not ledger.get_runtime("backfill_resume_days")
+
+
+@pytest.mark.asyncio
+async def test_csv_enables_automatic_backfill_only_for_recent_gaps(ledger, ergon, ha):
+    settings = FakeSettings(initial_history_days=365)
+    coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    yesterday = ergon.today - timedelta(days=1)
+    recent_gap = yesterday - timedelta(days=1)
+    older_gap = recent_gap - timedelta(days=1)
+    ledger.upsert_readings([ergon.readings_for(yesterday)[0]])
+    source = "\n".join([
+        "100,NEM12",
+        "200,METER,,E1,E1,,,kWh,30",
+        ",".join(["300", yesterday.strftime("%Y%m%d"), *(["0.5"] * 48), "A"]),
+        "900",
+    ]).encode()
+
+    assert coordinator.start_csv_import(source)
+    assert not (await coordinator._run_task).errors
+
+    async def empty_rolling():
+        ergon.calls.append("rolling")
+        return FetchResult(ACCOUNT, (), "structured")
+
+    ergon.fetch_rolling = empty_rolling
+    restarted, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    await restarted.run_once("scheduled")
+    assert restarted.snapshot().history_imported is True
+    assert ergon.calls == ["rates", "rolling", ("day", recent_gap)]
+    assert ledger.pending_backfill(older_gap, ergon.today) == [older_gap]
+
+
+@pytest.mark.asyncio
 async def test_backfill_fetches_partial_days_and_reuses_complete_days(ledger, ergon, ha):
     complete_day = ergon.today - timedelta(days=1)
     partial_day = ergon.today - timedelta(days=2)
     ledger.upsert_readings(ergon.readings_for(complete_day))
     ledger.upsert_readings(ergon.readings_for(partial_day)[:23])
+    ledger.set_runtime("csv_history_account", ACCOUNT)
     # A separate account's reading for the missing hour does not complete this day.
     ledger.upsert_readings([
         UsageReading("A-OTHER", TARIFF, local_interval(partial_day, 23), Decimal("0")),
@@ -298,6 +356,7 @@ async def test_pending_backfill_day_logs_a_retry_without_completion(ledger, ergo
     empty_day = ergon.today - timedelta(days=3)
     ergon.empty_days = {empty_day}
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     with caplog.at_level("INFO", logger="app.coordinator"):
         await coordinator.run_once("startup")
     assert f"Backfill {empty_day}: no data" in caplog.text
@@ -318,6 +377,7 @@ async def test_empty_backfill_day_completes_after_attempt_limit(ledger, ergon, h
     empty_day = ergon.today - timedelta(days=3)
     ergon.empty_days = {empty_day}
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     for _ in range(5):
         await coordinator.run_once("scheduled")
     start = backfill_start(ergon, 3)
@@ -334,6 +394,7 @@ async def test_empty_backfill_day_stays_pending_and_retries(ledger, ergon, ha):
     empty_day = ergon.today - timedelta(days=3)
     ergon.empty_days = {empty_day}
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     await coordinator.run_once("startup")
     start = backfill_start(ergon, 3)
     assert empty_day in ledger.pending_backfill(start, ergon.today)
@@ -351,6 +412,7 @@ async def test_empty_backfill_day_completes_after_attempt_limit(ledger, ergon, h
     empty_day = ergon.today - timedelta(days=3)
     ergon.empty_days = {empty_day}
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     for _ in range(5):
         await coordinator.run_once("scheduled")
     start = backfill_start(ergon, 3)
@@ -424,10 +486,11 @@ async def test_republish_creates_tou_statistics(ledger, ergon, ha):
 async def test_backfill_runs_newest_first_batch_and_checkpoints(ledger, ergon, ha):
     settings = FakeSettings(initial_history_days=365)
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
+    coordinator.reset_backfill(365)
     summary = await coordinator.run_once("startup")
-    # The rolling fetch already supplied the newest three days.
+    # Explicit refreshes fetch even if the rolling window saved those days.
     assert ergon.requested_days == [
-        ergon.today - timedelta(days=offset) for offset in range(4, 31)
+        ergon.today - timedelta(days=offset) for offset in range(1, 31)
     ]
     assert len(ledger.pending_backfill(backfill_start(ergon, 365), ergon.today)) == 335
     assert summary.backfill_days_processed == 30
@@ -786,6 +849,7 @@ async def test_gap_reporting_surfaces_unpriced_intervals(ledger, ergon, ha):
 @pytest.mark.asyncio
 async def test_checkpoint_only_after_ha_acknowledgement(ledger, ergon, ha):
     coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    coordinator.reset_backfill(3)
     # Rolling publish imports: energy, ToU windows x2 (usage + cost each),
     # then tariff cost.  Fail the first backfill day's energy import —
     # the 9th import overall (energy + 3 ToU + 3 ToU costs + cost +

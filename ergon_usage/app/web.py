@@ -89,6 +89,7 @@ def build_status_payload(snapshot: Any) -> dict[str, Any]:
         },
         "last_run": _sanitized_summary(snapshot.last_run),
         "error": snapshot.error,
+        "history_imported": getattr(snapshot, "history_imported", False),
     }
 
 
@@ -379,6 +380,11 @@ def render_index(payload: dict[str, Any]) -> str:
         f"<span class=\"num\">{html.escape(str(completed))} / {html.escape(str(total))} days</span></div>"
         + last_run_html
         + error_html
+        + (
+            '<p class="muted">Import an Ergon NEM12 CSV under Maintenance to seed history. '
+            'Regular syncs fetch recent usage.</p>'
+            if not payload.get("history_imported") else ""
+        )
         + (
             '<p class="muted">Confirm you can sign in to Ergon before resuming sync.</p>'
             if paused else ""

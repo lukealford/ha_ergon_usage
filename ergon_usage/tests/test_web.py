@@ -264,8 +264,8 @@ async def test_run_now_executes_real_coordinator_run(
         assert Decimal(body["costs"]["Tariff 11"]["usage_aud"]) == Decimal("1.140")
         # Two supply days (from the supply boundary the next midnight).
         assert Decimal(body["costs"]["Tariff 11"]["supply_aud"]) == Decimal("2.00")
-        assert body["backfill"]["completed_days"] == 3
-        assert body["backfill"]["total_days"] == 3
+        assert body["backfill"] == {"completed_days": 0, "total_days": 0}
+        assert body["history_imported"] is False
         assert body["last_run"]["readings_new"] == 72
         assert body["error"] is None
 
