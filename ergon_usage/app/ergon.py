@@ -803,6 +803,10 @@ def _resolve_readings(
 # and the hard timeout after which the session stops itself.
 VERIFY_POLL_SECONDS = 2.0
 VERIFY_TIMEOUT_SECONDS = 600
+_INSPECTION_NAVIGATION_ERRORS = (
+    "Unable to retrieve content because the page is navigating and changing the content",
+    "Execution context was destroyed, most likely because of a navigation",
+)
 CLICK_SETTLE_MS = 500
 
 _ACCOUNT_LINK = 'a[href*="/portal/A-"]'
@@ -902,7 +906,7 @@ class VerificationSession:
     async def _classify(self, response=None) -> None:
         """Inspect the page and set status; poll helper for the monitor."""
 
-        if self.page is None:
+        if self.page is None or self._closed or self._status in ("done", "error"):
             return
         try:
             block = _portal_access_block(
@@ -929,7 +933,19 @@ class VerificationSession:
                 self._last_access_signal = None
             else:
                 self._status = "challenge"
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            if self._closed or self._status in ("done", "error"):
+                return
+            if any(message in str(error) for message in _INSPECTION_NAVIGATION_ERRORS):
+                # Keep the current viewer state and inspect again on the next poll.
+                if self._status == "idle":
+                    self._status = "challenge"
+                logger.debug("Portal inspection deferred while the page navigates.")
+                return
+            logger.warning(
+                "Portal inspection failed: stage=interactive_verification error_type=%s",
+                type(error).__name__,
+            )
             self._set_error("Could not inspect the portal page. Try again.")
 
     async def _finish_success(self) -> None:

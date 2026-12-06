@@ -959,6 +959,86 @@ class TestVerificationSession:
         await session.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("during_start", [True, False])
+    @pytest.mark.parametrize(
+        "navigation_error",
+        [
+            "Page.content: Unable to retrieve content because the page "
+            "is navigating and changing the content.",
+            "Locator.count: Execution context was destroyed, most likely because of a navigation.",
+        ],
+    )
+    async def test_verification_recovers_when_inspection_overlaps_navigation(
+        self, during_start, navigation_error, monkeypatch
+    ):
+        import app.ergon as ergon_mod
+        from app.ergon import VerificationSession
+
+        monkeypatch.setattr(ergon_mod, "VERIFY_POLL_SECONDS", 0.01)
+        fake = _VerifyScenario()
+        fake.page.visible_selectors = set()
+        navigating = during_start
+        original_content = fake.page.content
+        original_locator = fake.page.locator
+
+        async def content():
+            if navigating and navigation_error.startswith("Page.content"):
+                raise RuntimeError(navigation_error)
+            return await original_content()
+
+        def locator(selector):
+            result = original_locator(selector)
+            if navigating and navigation_error.startswith("Locator.count"):
+                async def count():
+                    raise RuntimeError(navigation_error)
+
+                result.count = count
+            return result
+
+        monkeypatch.setattr(fake.page, "content", content)
+        monkeypatch.setattr(fake.page, "locator", locator)
+        session = VerificationSession(Settings(), None, browser_factory=fake.factory)
+        try:
+            await session.start()
+            if not during_start:
+                navigating = True
+                await session.click(400, 300)
+            assert session.status == "challenge"
+            assert session.error_message is None
+            assert not session.closed
+
+            navigating = False
+            fake.page.visible_selectors = {'input[type="email"]'}
+            async with asyncio.timeout(1):
+                while session.status != "signin":
+                    await asyncio.sleep(0.01)
+            assert fake.page.scenario.navigations == [ergon_mod.PORTAL_BASE]
+        finally:
+            await session.close()
+
+    @pytest.mark.asyncio
+    async def test_unexpected_inspection_error_is_reported_without_raw_details(
+        self, monkeypatch, caplog
+    ):
+        from app.ergon import VerificationSession
+
+        fake = _VerifyScenario()
+
+        async def content():
+            raise RuntimeError("private portal data")
+
+        monkeypatch.setattr(fake.page, "content", content)
+        session = VerificationSession(Settings(), None, browser_factory=fake.factory)
+        try:
+            await session.start()
+            assert session.status == "error"
+            assert session.error_message == "Could not inspect the portal page. Try again."
+            assert "error_type=RuntimeError" in caplog.text
+            assert "private portal data" not in caplog.text
+        finally:
+            await session.close()
+
+    @pytest.mark.asyncio
     async def test_lockout_seen_after_verification_is_logged(self, caplog):
         from app.ergon import VerificationSession
 
