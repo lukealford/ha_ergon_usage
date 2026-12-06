@@ -117,6 +117,9 @@ class FakePage:
         async def all(self) -> list:
             return []
 
+        def filter(self, **_kwargs):
+            return self
+
     class _FakeHeading:
         """One heading element returned by locator(...).all()."""
 
@@ -604,6 +607,53 @@ class TestFetchDay:
 
 
 class TestFetchRates:
+    @pytest.mark.asyncio
+    async def test_closes_better_offer_before_expanding_tariffs(self, monkeypatch):
+        scenario = Scenario()
+        scenario.page_html = TARIFF_HTML
+        original_locator = FakePage.locator
+
+        class OfferDialog(FakePage._Locator):
+            def __init__(self, page):
+                super().__init__(1)
+                self.page = page
+
+            def filter(self, *, has_text=None, visible=None):
+                if has_text is not None:
+                    assert has_text.search("Better Offer")
+                return self
+
+            def get_by_role(self, role, *, name):
+                assert role == "button"
+                assert name.fullmatch("×")
+                assert name.fullmatch("Close")
+                assert not name.fullmatch("Compare tariffs")
+                assert not name.fullmatch("Ok, thanks")
+                return self
+
+            async def click(self, **_kwargs):
+                self.page.clicked.append("close-offer")
+                scenario.navigations.append("close-offer")
+
+        def locator(page, selector):
+            if (
+                "dialog" in selector
+                and page.url == TARIFF_URL
+                and "close-offer" not in page.clicked
+            ):
+                return OfferDialog(page)
+            return original_locator(page, selector)
+
+        monkeypatch.setattr(FakePage, "locator", locator)
+        await make_client(scenario).fetch_rates()
+
+        first_tariff_click = next(
+            index for index, action in enumerate(scenario.navigations)
+            if action.startswith("click:heading:")
+        )
+        assert scenario.navigations.index("close-offer") < first_tariff_click
+        assert scenario.navigations.count("close-offer") == 1
+
     @pytest.mark.asyncio
     async def test_fetch_rates_loads_account_tariff_page(self):
         scenario = Scenario()

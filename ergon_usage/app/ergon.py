@@ -12,6 +12,7 @@ installed.  Tests inject a ``browser_factory`` and never import playwright.
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -50,6 +51,12 @@ CHART_RENDER_WAIT_MS = 45_000
 PAGE_LOAD_TIMEOUT_MS = 45_000
 # Settle time (ms) after an interaction (click/reload) before re-checking.
 CLICK_SETTLE_MS = 2_000
+OFFER_CLOSE_TIMEOUT_MS = 2_000
+BETTER_OFFER_TITLE = re.compile(r"\bBetter\s*Offer\b", re.IGNORECASE)
+OFFER_CLOSE_NAME = re.compile(
+    r"^(?:close(?: (?:dialog|modal|better offer))?|[x\u00d7\u2715\u2716])$",
+    re.IGNORECASE,
+)
 # Generous wait (ms) for a human to solve the AWS WAF challenge in headful
 # mode before the login form appears.
 CHALLENGE_WAIT_MS = 300_000
@@ -148,6 +155,24 @@ def _check_portal_access(
         signal, message = block
         _log_portal_block(stage, signal, response)
         raise AuthenticationError(message)
+
+
+async def _dismiss_better_offer(page) -> None:
+    """Close the optional tariff offer using its own X button."""
+    dialog = page.locator(
+        "dialog, [role='dialog'], [aria-modal='true'], .modal-content"
+    ).filter(has_text=BETTER_OFFER_TITLE, visible=True)
+    if not await dialog.count():
+        return
+    close = dialog.get_by_role("button", name=OFFER_CLOSE_NAME).filter(visible=True)
+    if await close.count() != 1:
+        return
+    try:
+        await close.click(timeout=OFFER_CLOSE_TIMEOUT_MS)
+    except Exception:  # noqa: BLE001 - the optional offer may disappear on its own
+        logger.debug("The Better Offer close button was unavailable.")
+        return
+    logger.info("Closed the Ergon Better Offer dialog.")
 
 # Walks every rendered Recharts bar shape and reads the React fiber's
 # ``memoizedProps.payload`` object, which carries the hourly usage row
@@ -308,6 +333,7 @@ class ErgonClient:
                     page.url, "rates", response=response, html=await page.content(),
                     signed_in=True,
                 )
+                await _dismiss_better_offer(page)
                 logger.info("Rates: page loaded; expanding tariff accordions...")
                 # The live portal renders tariffs as collapsed accordions:
                 # expand every heading naming a tariff before reading the DOM,
@@ -324,6 +350,7 @@ class ErgonClient:
                         continue
                     if "tariff" not in text.lower():
                         continue
+                    await _dismiss_better_offer(page)
                     try:
                         await heading.click(timeout=PAGE_LOAD_TIMEOUT_MS)
                         await page.wait_for_timeout(CLICK_SETTLE_MS)
@@ -388,6 +415,7 @@ class ErgonClient:
                     timeout=45_000,
                 )
                 check_access(response=response, html=await page.content())
+                await _dismiss_better_offer(page)
                 logger.info("Usage: page loaded; waiting for chart data...")
                 # The usage page is a SPA: the data arrives via XHR after
                 # load.  Wait until at least one JSON response has been
@@ -401,6 +429,8 @@ class ErgonClient:
                     await asyncio.sleep(min(0.25, remaining))
                 check_access()
                 await page.wait_for_timeout(1_000)
+                check_access(html=await page.content())
+                await _dismiss_better_offer(page)
                 # The chart renders asynchronously after load; wait for bar
                 # shapes before reading React props (bounded, best-effort —
                 # a non-usage page simply times out).  45s: low-memory hosts
@@ -431,6 +461,7 @@ class ErgonClient:
                         wait_until="domcontentloaded", timeout=PAGE_LOAD_TIMEOUT_MS
                     )
                     check_access(response=response, html=await page.content())
+                    await _dismiss_better_offer(page)
                     try:
                         await page.wait_for_selector(
                             ".recharts-bar-rectangle", timeout=CHART_RENDER_WAIT_MS
@@ -546,6 +577,8 @@ class _AuthenticatedRun:
             try:
                 await self._login(page)
                 account_id = await self._discover_account(page)
+                _check_portal_access(page.url, self._sign_in_stage, html=await page.content())
+                await _dismiss_better_offer(page)
             except Exception:
                 await page.close()
                 raise
