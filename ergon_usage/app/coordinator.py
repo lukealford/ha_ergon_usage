@@ -2,7 +2,7 @@
 
 The coordinator orchestrates one bounded run at a time: rates are recorded
 before cost calculation, the rolling three-day window is kept current, and a
-bounded batch of the oldest pending backfill days is completed only after
+bounded batch of the newest pending backfill days is completed only after
 Home Assistant acknowledges the corresponding statistics imports.  Retry,
 delay, and randomness are injected so tests never wait on real time.
 """
@@ -41,6 +41,7 @@ Reason = Literal["startup", "scheduled", "manual", "republish"]
 MAX_BACKOFF_SECONDS = 300
 STARTUP_JITTER_MIN_SECONDS = 5
 STARTUP_JITTER_MAX_SECONDS = 60
+PORTAL_PAUSE_KEY = "portal_sync_paused"
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,7 @@ class CostView:
 class CoordinatorStatus:
     """Sanitized status view built from real ledger and run state."""
 
-    phase: Literal["idle", "running", "error"]
+    phase: Literal["idle", "running", "error", "paused"]
     rates: dict[str, RateView]
     rate_periods: dict[str, list[RateView]]
     costs: dict[str, CostView]
@@ -127,13 +128,14 @@ class Coordinator:
         """Return the sanitized status view (no credentials)."""
 
         status = self._ledger.status()
-        phase: Literal["idle", "running", "error"] = (
+        paused_error = self._ledger.get_runtime(PORTAL_PAUSE_KEY)
+        phase: Literal["idle", "running", "error", "paused"] = (
             "error" if self._last_error else "idle"
         )
-        if self._run_lock.locked() or (
-            self._run_task is not None and not self._run_task.done()
-        ):
+        if self._run_active():
             phase = "running"
+        elif paused_error:
+            phase = "paused"
         rates: dict[str, RateView] = {}
         rate_periods: dict[str, list[RateView]] = {}
         costs: dict[str, CostView] = {}
@@ -182,7 +184,7 @@ class Coordinator:
             backfill_total=status.completed_backfill_days + len(self._pending_backfill()),
             imports=dict(status.imports),
             last_run=self._last_run,
-            error=self._last_error,
+            error=paused_error or self._last_error,
             gaps=self._last_run.gaps if self._last_run else (),
         )
 
@@ -200,7 +202,9 @@ class Coordinator:
     def request_run(self, reason: str) -> bool:
         """Request a run; return False when a run is active (coalesced)."""
 
-        if self._run_lock.locked():
+        if self._ledger.get_runtime(PORTAL_PAUSE_KEY):
+            return False
+        if self._run_active():
             self._pending.set()
             return False
         return True
@@ -213,7 +217,9 @@ class Coordinator:
         pending request and returns ``(True, True)`` so nothing is lost.
         """
 
-        if self._run_lock.locked():
+        if reason != "republish" and self._ledger.get_runtime(PORTAL_PAUSE_KEY):
+            return (False, False)
+        if self._run_active():
             self._pending.set()
             return (True, True)
         self._run_task = asyncio.get_running_loop().create_task(
@@ -221,11 +227,26 @@ class Coordinator:
         )
         return (True, False)
 
+    def resume_sync(self) -> tuple[bool, bool]:
+        """Explicitly clear the portal pause and start a fresh run."""
+        if self._run_active() or not self._ledger.get_runtime(PORTAL_PAUSE_KEY):
+            return (False, False)
+        self._ledger.set_runtime(PORTAL_PAUSE_KEY, "")
+        return self.run_now("manual")
+
+    def _run_active(self) -> bool:
+        return self._run_lock.locked() or (
+            self._run_task is not None and not self._run_task.done()
+        )
+
     async def run_once(self, reason: Reason) -> RunSummary:
         """Perform one full synchronization cycle, serialized."""
 
         logger.info("Sync run starting (reason: %s).", reason)
         async with self._run_lock:
+            paused_error = self._ledger.get_runtime(PORTAL_PAUSE_KEY)
+            if reason != "republish" and paused_error:
+                return RunSummary(reason, 0, 0, 0, 0, 0, errors=(paused_error,))
             summary = await self._run(reason)
             self._last_run = summary
             if summary.errors:
@@ -341,9 +362,12 @@ class Coordinator:
             self._ledger.set_runtime("full_republish_pending", "0")
             await self._publish(errors, None)
 
-        upsert = await self._sync_rolling(errors, rate_boundary)
-
-        processed, failed = await self._backfill_batch(errors)
+        upsert = None
+        processed = failed = 0
+        if not self._ledger.get_runtime(PORTAL_PAUSE_KEY):
+            upsert = await self._sync_rolling(errors, rate_boundary)
+        if not self._ledger.get_runtime(PORTAL_PAUSE_KEY):
+            processed, failed = await self._backfill_batch(errors)
 
         return RunSummary(
             reason=reason,
@@ -393,7 +417,7 @@ class Coordinator:
         try:
             rates = await self._ergon.fetch_rates()
         except ErgonError as error:
-            errors.append(self._sanitize(error))
+            self._record_portal_error(error, errors)
             logger.warning("Rate fetch failed: %s", self._sanitize(error))
             return ()
         if rates:
@@ -419,7 +443,7 @@ class Coordinator:
         try:
             result = await self._ergon.fetch_rolling()
         except ErgonError as error:
-            errors.append(self._sanitize(error))
+            self._record_portal_error(error, errors)
             logger.warning("Rolling sync failed: %s", self._sanitize(error))
             return None
         self._note_scope(result)
@@ -593,10 +617,10 @@ class Coordinator:
         today = self._today_brisbane()
         start = today - timedelta(days=self._settings.initial_history_days)
         pending = self._ledger.pending_backfill(start, today)
-        batch = sorted(pending)[: self._settings.backfill_batch_days]
+        batch = sorted(pending, reverse=True)[: self._settings.backfill_batch_days]
         if batch:
             logger.info(
-                "Backfill: %d days pending, processing oldest %d (%s .. %s).",
+                "Backfill: %d days pending, processing newest %d (%s .. %s).",
                 len(pending),
                 len(batch),
                 batch[0].isoformat(),
@@ -670,7 +694,7 @@ class Coordinator:
             try:
                 return await self._ergon.fetch_day(day)
             except AuthenticationError as error:
-                errors.append(self._sanitize(error))
+                self._record_portal_error(error, errors)
                 return None
             except ErgonError as error:
                 if not error.retryable or attempt >= self._settings.retry_limit:
@@ -913,6 +937,13 @@ class Coordinator:
 
     def _today_brisbane(self) -> date:
         return self._now_func().astimezone(BRISBANE).date()
+
+    def _record_portal_error(self, error: ErgonError, errors: list[str]) -> None:
+        message = self._sanitize(error)
+        errors.append(message)
+        if isinstance(error, AuthenticationError):
+            self._ledger.set_runtime(PORTAL_PAUSE_KEY, message)
+            self._pending.clear()
 
     @staticmethod
     def _sanitize(error: ErgonError) -> str:

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .config import Settings
@@ -104,6 +105,49 @@ SUBMIT_SELECTORS = (
     'button[type="submit"]',
     'input[type="submit"]',
 )
+
+
+def _requires_verification(response) -> bool:
+    return response is not None and response.headers.get(
+        "x-amzn-waf-action", ""
+    ).lower() in {"challenge", "captcha"}
+
+
+def _portal_access_block(
+    url: str, *, response=None, html: str = "", signed_in: bool = False
+) -> tuple[str, str] | None:
+    page_html = html.lower()
+    if "your account has been locked" in page_html:
+        return "account_locked", "Ergon reports that the account is locked."
+    if _requires_verification(response) or "amzn-captcha-verify-button" in page_html:
+        return "verification_required", "Ergon requires browser verification."
+    if response is not None and response.status in {401, 403, 429}:
+        return "access_denied", f"Ergon denied portal access (HTTP {response.status})."
+    if signed_in:
+        location = urlsplit(url)
+        if location.hostname == urlsplit(LOGIN_URL).hostname or location.path == "/auth/signin":
+            return "sign_in_redirect", "Ergon redirected the sync to sign in again."
+    return None
+
+
+def _log_portal_block(stage: str, signal: str, response) -> None:
+    logger.warning(
+        "Ergon portal access blocked: stage=%s signal=%s http_status=%s",
+        stage,
+        signal,
+        response.status if response is not None else "unavailable",
+    )
+
+
+def _check_portal_access(
+    url: str, stage: str, *, response=None, html: str = "", signed_in: bool = False
+) -> None:
+    """Surface an access block before parsing or retrying the page."""
+    block = _portal_access_block(url, response=response, html=html, signed_in=signed_in)
+    if block is not None:
+        signal, message = block
+        _log_portal_block(stage, signal, response)
+        raise AuthenticationError(message)
 
 # Walks every rendered Recharts bar shape and reads the React fiber's
 # ``memoizedProps.payload`` object, which carries the hourly usage row
@@ -250,15 +294,19 @@ class ErgonClient:
         """Fetch the tariff-metering page and parse its rate sections."""
 
         observed_at = datetime.now(timezone.utc)
-        async with self._run() as portal:
+        async with self._run("rates") as portal:
             url = TARIFF_URL_TEMPLATE.format(account=portal.account_id)
             page = await portal.context.new_page()
             try:
                 logger.info("Rates: loading %s", url)
-                await page.goto(
+                response = await page.goto(
                     url,
                     wait_until="domcontentloaded",
                     timeout=PAGE_LOAD_TIMEOUT_MS,
+                )
+                _check_portal_access(
+                    page.url, "rates", response=response, html=await page.content(),
+                    signed_in=True,
                 )
                 logger.info("Rates: page loaded; expanding tariff accordions...")
                 # The live portal renders tariffs as collapsed accordions:
@@ -282,6 +330,7 @@ class ErgonClient:
                     except Exception:
                         logger.debug("Tariff accordion click failed: %s", text[:40])
                 html = await page.content()
+                _check_portal_access(page.url, "rates", html=html, signed_in=True)
             finally:
                 await page.close()
         rates = extract_tariff_rates(html, portal.account_id, observed_at)
@@ -306,33 +355,51 @@ class ErgonClient:
 
     async def _fetch_usage(self, day: date | None) -> FetchResult:
         candidates: list[CapturedJson] = []
+        stage = "history" if day is not None else "rolling"
+        blocked_response = None
 
         async def _capture(response) -> None:
+            nonlocal blocked_response
+            if (
+                _requires_verification(response)
+                and urlsplit(response.url).hostname == urlsplit(PORTAL_BASE).hostname
+            ):
+                blocked_response = response
+                return
             await _capture_response_into(response, candidates)
 
-        async with self._run() as portal:
+        async with self._run(stage) as portal:
             # Reuse the login tab (WAF trust is page-scoped in practice); a
             # second tab was observed to render without data.
             page = portal.page
+
+            def check_access(*, response=None, html: str = "") -> None:
+                _check_portal_access(
+                    page.url, stage, response=blocked_response or response,
+                    html=html, signed_in=True,
+                )
+
             try:
                 page.on("response", _capture)
                 logger.info("Usage: loading usage page...")
-                await page.goto(
+                response = await page.goto(
                     self._usage_url(portal.account_id, day),
                     wait_until="domcontentloaded",
                     timeout=45_000,
                 )
+                check_access(response=response, html=await page.content())
                 logger.info("Usage: page loaded; waiting for chart data...")
                 # The usage page is a SPA: the data arrives via XHR after
                 # load.  Wait until at least one JSON response has been
                 # captured (bounded), then give rendering a moment before
                 # taking the DOM snapshot for the fallback path.
                 deadline = asyncio.get_running_loop().time() + USAGE_XHR_WAIT_MS / 1000
-                while not candidates:
+                while not candidates and blocked_response is None:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         break
                     await asyncio.sleep(min(0.25, remaining))
+                check_access()
                 await page.wait_for_timeout(1_000)
                 # The chart renders asynchronously after load; wait for bar
                 # shapes before reading React props (bounded, best-effort —
@@ -346,11 +413,13 @@ class ErgonClient:
                 except Exception:  # noqa: BLE001 - not a chart page
                     pass
                 html = await page.content()
+                check_access(html=html)
                 # The live portal renders usage as a Recharts chart; hourly
                 # rows live in the React props of each bar shape.  Read them
                 # while the page is open (returns [] on any failure).  Also
                 # capture the shape count so a failed read is self-describing.
                 chart_rows = await _read_chart_payloads(page)
+                check_access()
                 if chart_rows:
                     logger.info("Chart payload read: %d rows.", len(chart_rows))
                 else:
@@ -358,9 +427,10 @@ class ErgonClient:
                     # same-URL client-side navigation.  A full reload forces
                     # a fresh server-side render; retry once.
                     logger.info("No chart rendered; reloading the page once...")
-                    await page.reload(
+                    response = await page.reload(
                         wait_until="domcontentloaded", timeout=PAGE_LOAD_TIMEOUT_MS
                     )
+                    check_access(response=response, html=await page.content())
                     try:
                         await page.wait_for_selector(
                             ".recharts-bar-rectangle", timeout=CHART_RENDER_WAIT_MS
@@ -374,6 +444,7 @@ class ErgonClient:
                             )
                     except Exception:  # noqa: BLE001 - not a chart page
                         pass
+                    check_access(html=await page.content())
                 try:
                     chart_shape_count = await page.evaluate(
                         "document.querySelectorAll('.recharts-bar-rectangle path,"
@@ -381,6 +452,7 @@ class ErgonClient:
                     )
                 except Exception:  # noqa: BLE001
                     chart_shape_count = -1
+                check_access()
                 if not chart_rows:
                     # Zero shapes after reload: either a genuinely empty day
                     # (Ergon hasn't published data yet — a normal condition
@@ -399,12 +471,13 @@ class ErgonClient:
             portal.account_id, candidates, html, chart_rows, chart_shape_count, day
         )
 
-    def _run(self):
+    def _run(self, stage: str):
         """Context manager performing login and account discovery."""
 
         return _AuthenticatedRun(
             self._settings,
             self._browser_factory,
+            stage=stage,
             headful=self._headful,
             waf_store=self._waf_store,
         )
@@ -433,11 +506,13 @@ class _AuthenticatedRun:
         settings: Settings,
         browser_factory: BrowserOpener,
         *,
+        stage: str,
         headful: bool = False,
         waf_store: WafTokenStore | None = None,
     ) -> None:
         self._settings = settings
         self._browser_factory = browser_factory
+        self._sign_in_stage = f"{stage}_sign_in"
         self._headful = headful
         self._waf_store = waf_store
         self._opener = None
@@ -522,7 +597,10 @@ class _AuthenticatedRun:
         # /auth/signin?callbackUrl=/portal).  With a restored session (WAF
         # store carries the auth session token too), the dashboard renders
         # immediately with no login form.
-        await page.goto(PORTAL_BASE, wait_until="domcontentloaded")
+        response = await page.goto(PORTAL_BASE, wait_until="domcontentloaded")
+        _check_portal_access(
+            page.url, self._sign_in_stage, response=response, html=await page.content()
+        )
         # Wait for EITHER state: already logged in (account link) or the
         # sign-in form.  Challenge pages show neither (only hidden WAF
         # inputs), so a generic "input" wait would mislead.
@@ -532,6 +610,7 @@ class _AuthenticatedRun:
                 timeout=LOGIN_WAIT_MS if not self._headful else CHALLENGE_WAIT_MS,
             )
         except Exception:  # noqa: BLE001 - challenge or blocked page
+            _check_portal_access(page.url, self._sign_in_stage, html=await page.content())
             raise AuthenticationError() from None
         if await page.locator('a[href*="/portal/A-"]').count() > 0:
             # Session restored; no login needed.
@@ -553,6 +632,7 @@ class _AuthenticatedRun:
                 timeout=CHALLENGE_WAIT_MS if self._headful else LOGIN_WAIT_MS,
             )
         except Exception:  # noqa: BLE001 - navigation failure means bad login
+            _check_portal_access(page.url, self._sign_in_stage, html=await page.content())
             raise AuthenticationError() from None
 
     @staticmethod
@@ -718,6 +798,7 @@ class VerificationSession:
         self.page = None
         self._status = "idle"
         self._error_message: str | None = None
+        self._last_access_signal: str | None = None
         self._saw_account_link = False
         self._closed = False
         self._monitor_task: asyncio.Task | None = None
@@ -772,12 +853,12 @@ class VerificationSession:
                         logger.warning("Could not restore WAF cookies; continuing fresh.")
             self.page = await self._context.new_page()
             try:
-                await self.page.goto(PORTAL_BASE, wait_until="domcontentloaded")
+                response = await self.page.goto(PORTAL_BASE, wait_until="domcontentloaded")
             except Exception:  # noqa: BLE001 - navigation failure is a safe status
                 self._set_error("Portal could not be reached. Try again.")
                 await self._teardown()
                 return
-            await self._classify()
+            await self._classify(response)
             if self._status in ("idle", "challenge", "signin"):
                 self._monitor_task = asyncio.create_task(self._monitor())
         except Exception:  # noqa: BLE001 - never raise to the caller
@@ -785,12 +866,23 @@ class VerificationSession:
             self._set_error("Could not start the verification browser. Try again.")
             await self._teardown()
 
-    async def _classify(self) -> None:
+    async def _classify(self, response=None) -> None:
         """Inspect the page and set status; poll helper for the monitor."""
 
         if self.page is None:
             return
         try:
+            block = _portal_access_block(
+                self.page.url, response=response, html=await self.page.content()
+            )
+            if block is not None:
+                signal, message = block
+                if signal != self._last_access_signal:
+                    _log_portal_block("interactive_verification", signal, response)
+                    self._last_access_signal = signal
+                if signal == "account_locked":
+                    self._set_error(message)
+                    return
             if await self.page.locator(_ACCOUNT_LINK).count() > 0:
                 self._saw_account_link = True
                 await self._finish_success()
@@ -801,6 +893,7 @@ class VerificationSession:
             login_selector = ", ".join(EMAIL_SELECTORS)
             if await self.page.locator(login_selector).count() > 0:
                 self._status = "signin"
+                self._last_access_signal = None
             else:
                 self._status = "challenge"
         except Exception:  # noqa: BLE001
@@ -862,11 +955,11 @@ class VerificationSession:
         if self.page is None or self._closed or self._status == "error":
             return
         try:
-            await self.page.reload(wait_until="domcontentloaded")
+            response = await self.page.reload(wait_until="domcontentloaded")
             await self.page.wait_for_timeout(CLICK_SETTLE_MS)
         except Exception:  # noqa: BLE001
             return
-        await self._classify()
+        await self._classify(response)
 
     async def click_begin(self) -> bool:
         """Click the AWS challenge's Begin button if present.

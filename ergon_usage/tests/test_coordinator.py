@@ -341,12 +341,14 @@ async def test_republish_creates_tou_statistics(ledger, ergon, ha):
 
 
 @pytest.mark.asyncio
-async def test_backfill_runs_oldest_first_batch_and_checkpoints(ledger, ergon, ha):
+async def test_backfill_runs_newest_first_batch_and_checkpoints(ledger, ergon, ha):
     settings = FakeSettings(initial_history_days=365)
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
     summary = await coordinator.run_once("startup")
     assert len(ergon.requested_days) == 30
-    assert ergon.requested_days == sorted(ergon.requested_days)
+    assert ergon.requested_days == [
+        ergon.today - timedelta(days=offset) for offset in range(1, 31)
+    ]
     assert len(ledger.pending_backfill(backfill_start(ergon, 365), ergon.today)) == 335
     assert summary.backfill_days_processed == 30
     assert summary.backfill_days_failed == 0
@@ -357,7 +359,9 @@ async def test_current_data_precedes_bounded_backfill(ledger, ergon, ha):
     coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
     await coordinator.run_once("scheduled")
     assert ergon.calls[:2] == ["rates", "rolling"]
-    assert ergon.calls[2:] == [("day", day) for day in sorted(ergon.requested_days)]
+    assert ergon.calls[2:] == [
+        ("day", day) for day in sorted(ergon.requested_days, reverse=True)
+    ]
 
 
 @pytest.mark.asyncio
@@ -447,8 +451,7 @@ async def test_rates_fetched_once_per_day(ledger, ergon, ha):
 
 @pytest.mark.asyncio
 async def test_failed_rate_fetch_does_not_arm_the_gate(ledger, ergon, ha):
-    # A WAF/auth failure on the first run must NOT count as "fetched
-    # today": the next run retries the fetch.
+    # A failed authentication must leave rates due when the operator resumes.
     coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
 
     original_fetch_rates = ergon.fetch_rates
@@ -462,9 +465,12 @@ async def test_failed_rate_fetch_does_not_arm_the_gate(ledger, ergon, ha):
     assert summary.errors
     assert ledger.get_runtime("rates_last_fetch_date") is None
 
-    # Next run: portal reachable again, rates fetched and gate armed.
+    # Resume explicitly after the portal is reachable again.
     ergon.fetch_rates = original_fetch_rates
     await coordinator.run_once("scheduled")
+    assert ergon.calls == ["rates"]
+    assert coordinator.resume_sync() == (True, False)
+    await coordinator._run_task
     assert ergon.calls.count("rates") == 2
     assert ledger.get_runtime("rates_last_fetch_date") is not None
 
@@ -529,16 +535,16 @@ async def test_transient_retry_backs_off_then_completes(ledger, ergon, ha):
 async def test_retry_exhaustion_stops_batch_and_retains_days(ledger, ergon, ha):
     settings = FakeSettings(retry_limit=1)
     coordinator, delays = make_recording_coordinator(settings, ledger, ergon, ha)
-    # Backfill pending range is [today - 3, today); today-3 is the oldest.
+    # Backfill pending range is [today - 3, today); yesterday is the newest.
     # The rolling window already covered today-3..today, but backfill days
     # are only marked complete via complete_backfill, so today-3 is pending.
-    failing_day = ergon.today - timedelta(days=3)
+    failing_day = ergon.today - timedelta(days=1)
     ergon.day_failures[failing_day] = [_ALWAYS]
     summary = await coordinator.run_once("startup")
     assert summary.backfill_days_failed == 1
     assert summary.errors
     remaining = ledger.pending_backfill(backfill_start(ergon, 3), ergon.today)
-    # The failing day (oldest) stays pending; batch stopped before the rest.
+    # The failing day stays pending; the batch stopped before the rest.
     assert remaining == [
         ergon.today - timedelta(days=3),
         ergon.today - timedelta(days=2),
@@ -552,13 +558,27 @@ async def test_retry_exhaustion_stops_batch_and_retains_days(ledger, ergon, ha):
 @pytest.mark.asyncio
 async def test_authentication_error_stops_without_retry(ledger, ergon, ha):
     coordinator, delays = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
-    failing_day = ergon.today - timedelta(days=3)
+    failing_day = ergon.today - timedelta(days=1)
     ergon.day_failures[failing_day] = [AuthenticationError()]
     summary = await coordinator.run_once("startup")
     assert summary.backfill_days_failed == 1
     assert 1.5 not in delays  # no retry backoff happened
     assert failing_day in ledger.pending_backfill(backfill_start(ergon, 3), ergon.today)
     assert summary.errors
+    assert ergon.requested_days == [failing_day]
+
+    restarted, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    assert restarted.snapshot().phase == "paused"
+    assert restarted.run_now("manual") == (False, False)
+    await restarted.run_once("startup")
+    await restarted.run_once("scheduled")
+    await restarted.run_once("republish")
+    assert restarted.snapshot().phase == "paused"
+    assert ergon.requested_days == [failing_day]
+
+    assert restarted.resume_sync() == (True, False)
+    await restarted._run_task
+    assert ergon.requested_days[1] == failing_day
 
 
 @pytest.mark.asyncio

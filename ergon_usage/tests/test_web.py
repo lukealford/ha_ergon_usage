@@ -115,6 +115,12 @@ class FakeCoordinator:
         self.runs.append(reason)
         self.busy = False
 
+    def resume_sync(self) -> tuple[bool, bool]:
+        if self.snapshot_value.phase != "paused":
+            return (False, False)
+        self.snapshot_value.phase = "idle"
+        return self.run_now("manual")
+
     def reset_backfill(self, days: int) -> int:
         self.resets: list[int] = getattr(self, "resets", [])
         self.resets.append(days)
@@ -169,6 +175,20 @@ async def test_run_now_accepts_and_coalesces(aiohttp_client_factory, coordinator
     assert (await second.json())["coalesced"] is True
     assert coordinator.requests == ["manual", "manual"]
     coordinator.busy = False
+
+
+@pytest.mark.asyncio
+async def test_paused_dashboard_offers_explicit_resume(aiohttp_client_factory, coordinator):
+    coordinator.snapshot_value.phase = "paused"
+    client = await aiohttp_client_factory(create_app(coordinator))
+    response = await client.get("/")
+    dashboard = await response.text()
+    assert "Resume sync" in dashboard
+    assert 'data-endpoint="./api/resume-sync"' in dashboard
+    response = await client.post("/api/resume-sync")
+    assert response.status == 202
+    assert (await response.json())["accepted"] is True
+    assert coordinator.requests == ["manual"]
 
 
 @pytest.mark.asyncio

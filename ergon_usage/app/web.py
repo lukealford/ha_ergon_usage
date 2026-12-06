@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 import html
-import json
 import logging
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -217,7 +216,7 @@ def _phase_badge(phase: str) -> str:
         return f'<span class="badge ok">{text}</span>'
     if lower in {"error", "failed"}:
         return f'<span class="badge err">{text}</span>'
-    if lower in {"error_present", "degraded"}:
+    if lower in {"error_present", "degraded", "paused"}:
         return f'<span class="badge warn">{text}</span>'
     return f'<span class="badge">{text}</span>'
 
@@ -326,6 +325,10 @@ def render_index(payload: dict[str, Any]) -> str:
     """Render the HA-styled status dashboard (relative URLs only)."""
 
     error = payload.get("error")
+    phase = payload["phase"]
+    paused = phase == "paused"
+    run_endpoint = "./api/resume-sync" if paused else "./api/run"
+    run_label = "Resume sync" if paused else "Run now"
     last_run = payload.get("last_run")
     completed = payload["backfill"]["completed_days"]
     total = payload["backfill"]["total_days"]
@@ -358,19 +361,22 @@ def render_index(payload: dict[str, Any]) -> str:
     )
     body = (
         '<h1><span class="logo">E</span>Ergon Usage</h1>'
-        + f'<script>document.documentElement.dataset.status = '
-        f"{html.escape(json.dumps({'phase': payload['phase']}))};</script>"
         '<div class="card">'
         '<div class="card-head"><h2>Sync</h2>'
-        + _phase_badge(payload["phase"])
+        + _phase_badge(phase)
         + "</div>"
         "<progress max=\"100\" value=\"0\">Synchronizing</progress>"
         + f'<div class="stat"><span class="muted">Backfill progress</span>'
         f"<span class=\"num\">{html.escape(str(completed))} / {html.escape(str(total))} days</span></div>"
         + last_run_html
         + error_html
+        + (
+            '<p class="muted">Confirm you can sign in to Ergon before resuming sync.</p>'
+            if paused else ""
+        )
         + '<div class="toolbar" style="margin-bottom:0">'
-        '<button type="button" id="run-now">Run now</button>'
+        f'<button type="button" id="run-now" data-endpoint="{run_endpoint}" '
+        f'data-phase="{html.escape(phase)}">{run_label}</button>'
         '<span id="run-note" class="muted" role="status"></span>'
         '<a href="./verify"><button type="button" class="secondary">'
         "WAF verification</button></a>"
@@ -410,14 +416,16 @@ def render_index(payload: dict[str, Any]) -> str:
         "long-term statistics.</footer>"
         + "<script>"
         "var runBtn = document.getElementById('run-now');"
+        "var runLabel = runBtn.textContent;"
         "var runNote = document.getElementById('run-note');"
         "var pollTimer = null;"
         "function setRunning(running) {"
         "  runBtn.disabled = running;"
-        "  runBtn.textContent = running ? 'Running…' : 'Run now';"
+        "  runBtn.textContent = running ? 'Running…' : runLabel;"
         "  if (running) { runNote.textContent = 'Synchronization in progress'; }"
         "}"
         "async function pollPhase() {"
+        "  pollTimer = null;"
         "  try {"
         "    const r = await fetch('./api/status', {cache: 'no-store'});"
         "    const s = await r.json();"
@@ -437,13 +445,12 @@ def render_index(payload: dict[str, Any]) -> str:
         "runBtn.addEventListener('click', async () => {"
         "  if (runBtn.disabled) return;"
         "  setRunning(true);"
-        "  try { await fetch('./api/run', {method: 'POST'}); } catch (e) {}"
+        "  try { await fetch(runBtn.dataset.endpoint, {method: 'POST'}); } catch (e) {}"
         "  pollPhase();"
         "});"
         "(function initialPhase() {"
         "  try {"
-        "    const s = JSON.parse(document.documentElement.dataset.status || '{}');"
-        "    const phase = String(s.phase || '').toLowerCase();"
+        "    const phase = runBtn.dataset.phase;"
         "    if (phase === 'running' || phase === 'syncing') {"
         "      setRunning(true); pollPhase();"
         "    }"
@@ -461,8 +468,6 @@ def render_index(payload: dict[str, Any]) -> str:
         "      body: JSON.stringify({days: days})});"
         "    const s = await r.json();"
         "    if (typeof s.cleared === 'number') {"
-        "      runNote.textContent = 'Cleared ' + s.cleared + ' day(s); triggering re-fetch';"
-        "      await fetch('./api/run', {method: 'POST'});"
         "      setRunning(true); pollPhase();"
         "    }"
         "  } catch (e) {}"
@@ -616,7 +621,19 @@ def create_app(coordinator: Any, verification: Any = None) -> web.Application:
     async def run_now(request: web.Request) -> web.Response:
         accepted, coalesced = coordinator.run_now("manual")
         return _no_store(
-            web.json_response({"accepted": accepted, "coalesced": coalesced}, status=202)
+            web.json_response(
+                {"accepted": accepted, "coalesced": coalesced},
+                status=202 if accepted else 409,
+            )
+        )
+
+    async def resume_sync(request: web.Request) -> web.Response:
+        accepted, coalesced = coordinator.resume_sync()
+        return _no_store(
+            web.json_response(
+                {"accepted": accepted, "coalesced": coalesced},
+                status=202 if accepted else 409,
+            )
         )
 
     async def reset_backfill(request: web.Request) -> web.Response:
@@ -731,6 +748,7 @@ def create_app(coordinator: Any, verification: Any = None) -> web.Application:
     app.router.add_get("/", index)
     app.router.add_get("/api/status", status)
     app.router.add_post("/api/run", run_now)
+    app.router.add_post("/api/resume-sync", resume_sync)
     app.router.add_post("/api/reset-backfill", reset_backfill)
     app.router.add_post("/api/republish", republish)
     app.router.add_post("/api/reset-cost-data", reset_cost_data)

@@ -17,7 +17,7 @@ sync status — never your credentials.
 - Imports hourly energy usage per tariff as Home Assistant statistics named
   `ergon:<tariff>` and per-tariff cost statistics named `ergon:<tariff>_cost`.
 - Performs a one-time historical backfill (up to 365 days) in bounded batches,
-  resuming across restarts.
+  starting with the newest pending day and resuming across restarts.
 - Re-syncs every `poll_interval_hours` to pick up fresh rolling usage.
 - Exposes `/health` and a sanitized `/api/status` on the ingress port.
 
@@ -114,13 +114,22 @@ all log output.
 
 Failures surface as sanitized error categories:
 
-- `authentication_error` — credentials rejected by the Ergon portal.
+- `authentication_error` — sign-in or portal access failed.
 - `account_discovery_error` — could not identify the Ergon account.
 - `extraction_error` (retryable) — usage/rate data could not be extracted.
 - `import_error` — Home Assistant statistics import failed.
 
 Check the add-on log (**Log** tab) for the category and safe message. Data is
 stored in `/data/ergon_usage.sqlite3`; removing the add-on's data resets state.
+
+An authentication error pauses Ergon synchronization across restarts.
+Pending history stays queued. If Ergon reports a lockout, wait for the
+lockout to end and confirm you can sign in to Ergon. Then select **Resume
+sync** on the add-on dashboard.
+
+Portal access warnings log the sync stage, the detected signal, and the HTTP
+status when available. This records what the add-on observed without exposing
+credentials, cookies, or portal response bodies.
 
 ## Architecture
 

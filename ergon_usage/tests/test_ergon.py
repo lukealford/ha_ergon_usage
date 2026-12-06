@@ -314,6 +314,70 @@ def make_client(scenario: Scenario) -> ErgonClient:
     return ErgonClient(Settings(), browser_factory=scenario.factory)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        ("challenge", "verification"),
+        ("background challenge", "verification"),
+        ("late challenge", "verification"),
+        ("locked", "account is locked"),
+        ("redirect", "sign in again"),
+        ("rate limit", "HTTP 429"),
+    ],
+)
+async def test_history_stops_on_portal_block_without_reloading(
+    monkeypatch, caplog, block, message
+):
+    original_goto = FakePage.goto
+    original_evaluate = FakePage.evaluate
+    scenario = Scenario()
+    if block == "background challenge":
+        response = FakeResponse(PORTAL_URL, 202, "text/html", None)
+        response.headers["x-amzn-waf-action"] = "challenge"
+        scenario.usage_responses = [response]
+
+    async def challenged_goto(self, url, **kwargs):
+        await original_goto(self, url, **kwargs)
+        if "/usage" not in url:
+            return
+        if block == "challenge":
+            response = FakeResponse(url, 202, "text/html", None)
+            response.headers["x-amzn-waf-action"] = "challenge"
+            response.headers["set-cookie"] = "secret-test-cookie"
+            return response
+        if block == "locked":
+            scenario.page_html = "<p>Your account has been locked for an hour.</p>"
+        if block == "redirect":
+            self.url = "https://myaccount.ergonretail.com.au/auth/signin"
+        if block == "rate limit":
+            return FakeResponse(url, 429, "text/html", None)
+
+    async def unexpected_reload(self, **kwargs):
+        pytest.fail("Challenged history page was reloaded")
+
+    async def evaluate(self, script):
+        if block == "late challenge" and "__react" in script:
+            response = FakeResponse(PORTAL_URL, 202, "text/html", None)
+            response.headers["x-amzn-waf-action"] = "challenge"
+            await self.emit(response)
+        return await original_evaluate(self, script)
+
+    if block == "late challenge":
+        scenario.usage_responses = [usage_json_response()]
+
+    monkeypatch.setattr(FakePage, "goto", challenged_goto)
+    monkeypatch.setattr(FakePage, "reload", unexpected_reload)
+    monkeypatch.setattr(FakePage, "evaluate", evaluate)
+    with pytest.raises(AuthenticationError, match=message):
+        await make_client(scenario).fetch_day(date(2026, 9, 1))
+    assert "stage=history" in caplog.text
+    if "challenge" in block:
+        assert "signal=verification_required" in caplog.text
+        assert "http_status=202" in caplog.text
+    assert "secret-test-cookie" not in caplog.text
+
+
 def rolling_url(account: str = "A-TEST123", *, today: date | None = None) -> str:
     today = today or datetime.now(ZoneInfo("Australia/Brisbane")).date()
     start = today - timedelta(days=2)
@@ -843,6 +907,28 @@ class TestVerificationSession:
         await session.start()
         assert session.status == "signin"
         await session.close()
+
+    @pytest.mark.asyncio
+    async def test_lockout_seen_after_verification_is_logged(self, caplog):
+        from app.ergon import VerificationSession
+
+        fake = _VerifyScenario()
+        fake.page.visible_selectors = set()
+        session = VerificationSession(Settings(), None, browser_factory=fake.factory)
+        await session.start()
+        try:
+            assert session.status == "challenge"
+            fake.page.scenario.page_html = (
+                "<p>Your account has been locked for an hour.</p>"
+                "<p>private portal content</p>"
+            )
+            await session.click(400, 300)
+            assert session.status == "error"
+            assert "account is locked" in session.error_message
+            assert "stage=interactive_verification signal=account_locked" in caplog.text
+            assert "private portal content" not in caplog.text
+        finally:
+            await session.close()
 
     @pytest.mark.asyncio
     async def test_done_immediately_when_account_link_present(self, tmp_path):
