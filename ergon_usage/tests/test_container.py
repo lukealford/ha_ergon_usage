@@ -84,7 +84,7 @@ def test_readme_documents_safe_first_run_procedure():
     readme = _read("README.md")
     assert "The first sync fetches tariff" in readme
     assert "Import an Ergon NEM12 export to seed history and enable recent gap retries." in readme
-    assert "capped at two completed days" in readme
+    assert "previous three Brisbane" in readme
 
 
 def test_readme_documents_energy_dashboard_statistics():

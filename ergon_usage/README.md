@@ -3,9 +3,8 @@
 Securely collect and view Ergon Electricity electricity usage in Home Assistant.
 
 The add-on logs in to the Ergon Energy customer portal with Playwright, discovers
-your account and tariffs, fetches current rates, the rolling three-day usage
-view, and
-historical usage, then imports the results into Home Assistant as long-term
+your account and tariffs, fetches current rates, recent usage, and historical
+usage, then imports the results into Home Assistant as long-term
 statistics. A built-in web panel (via ingress) shows account, tariff, rate, and
 sync status — never your credentials.
 
@@ -17,10 +16,10 @@ sync status — never your credentials.
 - Imports hourly energy usage per tariff as Home Assistant statistics named
   `ergon:<tariff>` and per-tariff cost statistics named `ergon:<tariff>_cost`.
 - Seeds historical usage from an Ergon NEM12 export.
-- Re-syncs every `poll_interval_hours` for today and the previous two Brisbane days.
-  After the first successful CSV import, automatic backfill can retry gaps in
-  those two completed days and reuses saved days with all 24 hourly readings
-  for each tracked tariff.
+- Re-syncs every `poll_interval_hours` for today and the previous three Brisbane
+  days. Each sync checks those three completed days for all 24 hourly readings
+  per tracked tariff and fetches incomplete days individually. Empty days can
+  be retried while they remain in that window.
 - **Reset backfill** explicitly queues a fresh portal fetch for the selected
   dates, including dates outside the recent window. These requests run in
   bounded batches, newest first, and resume across restarts.
@@ -53,7 +52,7 @@ add the local path as a repository instead.)
 | `ergon_email`           | email    | required | —       | Ergon portal login email (stored only in add-on config).    |
 | `ergon_password`        | password | required | —       | Ergon portal login password (stored only in add-on config). |
 | `poll_interval_hours`   | int      | 6–48     | 12      | Hours between rolling re-syncs.                             |
-| `initial_history_days`  | int      | 1–730    | 365     | Automatic gap-retry window after CSV import, capped at two completed days. |
+| `initial_history_days`  | int      | 1–730    | 365     | Legacy option retained for existing configurations. Recent sync checks three completed days. |
 | `backfill_batch_days`   | int      | 1–60     | 30      | Days processed per backfill batch, including explicit refreshes. |
 | `request_delay_seconds` | int      | 0–60     | 3       | Delay between portal requests.                              |
 | `retry_limit`           | int      | 0–10     | 5       | Retries per failed portal request.                          |

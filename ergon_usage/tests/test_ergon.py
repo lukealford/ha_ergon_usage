@@ -387,7 +387,7 @@ async def test_history_stops_on_portal_block_without_reloading(
 
 def rolling_url(account: str = "A-TEST123", *, today: date | None = None) -> str:
     today = today or datetime.now(ZoneInfo("Australia/Brisbane")).date()
-    start = today - timedelta(days=2)
+    start = today - timedelta(days=3)
     return (
         f"https://myaccount.ergonretail.com.au/portal/{account}/tariff-metering/usage"
         f"?periodDays=custom&startDate={start.strftime('%d/%m/%Y')}"

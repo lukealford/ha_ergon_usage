@@ -249,7 +249,7 @@ async def test_csv_adds_missing_hours_and_publishes_while_portal_is_paused(ledge
 
 
 @pytest.mark.asyncio
-async def test_regular_sync_before_csv_import_only_fetches_rolling_usage(ledger, ergon, ha):
+async def test_regular_sync_before_csv_import_reuses_complete_rolling_days(ledger, ergon, ha):
     coordinator, _ = make_recording_coordinator(
         FakeSettings(initial_history_days=365), ledger, ergon, ha
     )
@@ -259,6 +259,36 @@ async def test_regular_sync_before_csv_import_only_fetches_rolling_usage(ledger,
     assert ergon.calls == ["rates", "rolling"]
     assert coordinator.snapshot().history_imported is False
     assert coordinator.snapshot().backfill_total == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("csv_imported", [False, True])
+async def test_sync_recovers_recent_gaps_even_with_old_checkpoints(ledger, ergon, ha, csv_imported):
+    yesterday, missing, oldest = [ergon.today - timedelta(days=n) for n in (1, 2, 3)]
+    if csv_imported:
+        ledger.set_runtime("csv_history_account", ACCOUNT)
+    ergon.empty_days.add(yesterday)
+    ledger.complete_backfill(missing)
+
+    async def empty_rolling():
+        return FetchResult(ACCOUNT, (), "chart")
+
+    ergon.fetch_rolling = empty_rolling
+    coordinator, _ = make_recording_coordinator(
+        FakeSettings(initial_history_days=1), ledger, ergon, ha
+    )
+    await coordinator.run_once("manual")
+
+    assert ergon.requested_days == [yesterday, missing, oldest]
+    assert not ledger.has_complete_day(ACCOUNT, (TARIFF,), local_interval(yesterday, 0))
+    assert ledger.has_complete_day(ACCOUNT, (TARIFF,), local_interval(missing, 0))
+    assert ledger.has_complete_day(ACCOUNT, (TARIFF,), local_interval(oldest, 0))
+
+    ergon.empty_days.clear()
+    await coordinator.run_once("scheduled")
+
+    assert ergon.requested_days == [yesterday, missing, oldest, yesterday]
+    assert ledger.has_complete_day(ACCOUNT, (TARIFF,), local_interval(yesterday, 0))
 
 
 @pytest.mark.asyncio
@@ -276,12 +306,13 @@ async def test_resume_discards_an_old_automatic_backfill_queue(ledger, ergon, ha
 
 
 @pytest.mark.asyncio
-async def test_csv_enables_automatic_backfill_only_for_recent_gaps(ledger, ergon, ha):
+async def test_automatic_backfill_reuses_csv_days_and_leaves_older_gaps(ledger, ergon, ha):
     settings = FakeSettings(initial_history_days=365)
     coordinator, _ = make_recording_coordinator(settings, ledger, ergon, ha)
     yesterday = ergon.today - timedelta(days=1)
     recent_gap = yesterday - timedelta(days=1)
-    older_gap = recent_gap - timedelta(days=1)
+    last_recent_gap = yesterday - timedelta(days=2)
+    older_gap = yesterday - timedelta(days=3)
     ledger.upsert_readings([ergon.readings_for(yesterday)[0]])
     source = "\n".join([
         "100,NEM12",
@@ -301,8 +332,8 @@ async def test_csv_enables_automatic_backfill_only_for_recent_gaps(ledger, ergon
     restarted, _ = make_recording_coordinator(settings, ledger, ergon, ha)
     await restarted.run_once("scheduled")
     assert restarted.snapshot().history_imported is True
-    assert ergon.calls == ["rates", "rolling", ("day", recent_gap)]
-    assert ledger.pending_backfill(older_gap, ergon.today) == [older_gap]
+    assert ergon.calls == ["rates", "rolling", ("day", recent_gap), ("day", last_recent_gap)]
+    assert not ledger.has_complete_day(ACCOUNT, (TARIFF,), local_interval(older_gap, 0))
 
 
 @pytest.mark.asyncio
@@ -310,6 +341,7 @@ async def test_backfill_fetches_partial_days_and_reuses_complete_days(ledger, er
     complete_day = ergon.today - timedelta(days=1)
     partial_day = ergon.today - timedelta(days=2)
     ledger.upsert_readings(ergon.readings_for(complete_day))
+    ledger.upsert_readings(ergon.readings_for(ergon.today - timedelta(days=3)))
     ledger.upsert_readings(ergon.readings_for(partial_day)[:23])
     ledger.set_runtime("csv_history_account", ACCOUNT)
     # A separate account's reading for the missing hour does not complete this day.
@@ -327,7 +359,7 @@ async def test_backfill_fetches_partial_days_and_reuses_complete_days(ledger, er
     await coordinator.run_once("startup")
 
     assert ergon.requested_days == [partial_day]
-    assert ledger.pending_backfill(partial_day, ergon.today) == []
+    assert ledger.has_complete_day(ACCOUNT, (TARIFF,), local_interval(partial_day, 0))
 
 
 @pytest.mark.asyncio

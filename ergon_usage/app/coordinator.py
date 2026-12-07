@@ -1,7 +1,7 @@
 """Resumable coordination of Ergon synchronization, costing, and import.
 
 The coordinator orchestrates one bounded run at a time: rates are recorded
-before cost calculation, the rolling three-day window is kept current, and a
+before cost calculation, the rolling usage window is kept current, and a
 bounded batch of the newest pending backfill days is completed only after
 Home Assistant acknowledges the corresponding statistics imports.  Retry,
 delay, and randomness are injected so tests never wait on real time.
@@ -207,9 +207,14 @@ class Coordinator:
 
     def _pending_backfill(self) -> list[date]:
         today = self._today_brisbane()
-        recent_days = min(self._settings.initial_history_days, ROLLING_COMPLETED_DAYS)
-        start = today - timedelta(days=recent_days) if self._has_imported_history() else today
-        return self._ledger.pending_backfill(start, today, include_older_refreshes=True)
+        pending = set(self._ledger.pending_backfill(today, today, include_older_refreshes=True))
+        if self._account_id is not None:
+            for offset in range(1, ROLLING_COMPLETED_DAYS + 1):
+                day = today - timedelta(days=offset)
+                start = datetime.combine(day, time.min, tzinfo=BRISBANE)
+                if not self._ledger.has_complete_day(self._account_id, self._tariffs, start):
+                    pending.add(day)
+        return sorted(pending)
 
     def request_run(self, reason: str) -> bool:
         """Request a run; return False when a run is active (coalesced)."""
@@ -748,10 +753,10 @@ class Coordinator:
             upsert.corrected,
         )
         if not result.readings:
-            # No data for the day: either Ergon has not published it yet or
-            # the chart failed to render.  Do NOT complete the day — record
-            # the empty attempt and leave it pending so a later batch
-            # retries; after the attempt limit it is marked complete.
+            if refresh_token is None:
+                logger.info("Backfill %s: no data; will retry while in the recent window.", day)
+                return True
+            # Explicit refreshes can span older dates, so cap their empty retries.
             attempts = self._ledger.record_empty_backfill(day, refresh_token=refresh_token)
             if attempts is None:
                 return True
