@@ -1,4 +1,4 @@
-"""Home Assistant Supervisor statistics import over the WebSocket API."""
+"""Publish statistics and sensor states through the Home Assistant Supervisor."""
 
 import asyncio
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ from app.models import StatisticPoint
 _LOGGER = logging.getLogger(__name__)
 
 _WS_URL = "ws://supervisor/core/websocket"
+_API_URL = "http://supervisor/core/api"
 _CONNECT_TIMEOUT = 30.0
 _RECEIVE_TIMEOUT = 30.0
 
@@ -31,7 +32,7 @@ class StatisticMetadata:
 
 
 class HomeAssistantClient:
-    """Imports external statistics into Home Assistant via the Supervisor WebSocket API."""
+    """Publishes data to Home Assistant through the Supervisor API proxy."""
 
     def __init__(
         self,
@@ -39,6 +40,7 @@ class HomeAssistantClient:
         session_factory=None,
         *,
         base_url: str = _WS_URL,
+        api_url: str = _API_URL,
         connect_timeout: float = _CONNECT_TIMEOUT,
         receive_timeout: float = _RECEIVE_TIMEOUT,
     ) -> None:
@@ -50,8 +52,35 @@ class HomeAssistantClient:
         self._token = token
         self._session_factory = session_factory or aiohttp.ClientSession
         self._base_url = base_url
+        self._api_url = api_url.rstrip("/")
         self._connect_timeout = connect_timeout
         self._receive_timeout = receive_timeout
+
+    async def set_rate_sensor(
+        self, entity_id: str, name: str, unit: str, value: Decimal | None
+    ) -> None:
+        """Create or update a tariff rate in the Home Assistant state machine."""
+        payload = {
+            "state": format(value, "f") if value is not None else "unavailable",
+            "attributes": {"friendly_name": name, "unit_of_measurement": unit},
+        }
+        try:
+            timeout = aiohttp.ClientTimeout(total=self._connect_timeout)
+            async with self._session_factory(timeout=timeout) as session:
+                async with session.post(
+                    f"{self._api_url}/states/{entity_id}",
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    json=payload,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status not in (200, 201):
+                        raise ImportError(
+                            f"Home Assistant rejected tariff sensor {entity_id} (HTTP {response.status})."
+                        )
+        except (aiohttp.ClientError, OSError, TimeoutError) as error:
+            raise ImportError(
+                f"Unable to publish tariff sensor {entity_id} to Home Assistant."
+            ) from error
 
     async def import_statistics(
         self,

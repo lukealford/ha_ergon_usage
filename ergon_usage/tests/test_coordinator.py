@@ -138,6 +138,13 @@ class FakeHA:
     def __init__(self) -> None:
         self.calls: list[ImportCall] = []
         self.fail_after: int | None = None
+        self.sensors: dict[str, Decimal | None] = {}
+        self.fail_sensor: str | None = None
+
+    async def set_rate_sensor(self, entity_id, name, unit, value) -> None:
+        if entity_id == self.fail_sensor:
+            raise ErgonImportError("Could not update tariff sensor.")
+        self.sensors[entity_id] = value
 
     async def import_statistics(self, metadata, points) -> None:
         if self.fail_after is not None and len(self.calls) + 1 == self.fail_after:
@@ -216,6 +223,46 @@ def backfill_start(ergon: FakeErgon, days: int) -> date:
 
 def local_interval(day: date, hour: int) -> datetime:
     return datetime(day.year, day.month, day.day, hour, tzinfo=BRISBANE).astimezone(UTC)
+
+
+@pytest.mark.asyncio
+async def test_tariff_sensors_publish_fresh_and_saved_rates(ledger, ergon, ha):
+    ergon.extra_rate = TariffRate(
+        ACCOUNT, "Tariff 33", ergon.rate.observed_at, Decimal("0.20"), None
+    )
+    coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    await coordinator.run_once("startup")
+    expected = {
+        "sensor.ergon_a_test123_tariff_11_usage_rate": Decimal("0.30"),
+        "sensor.ergon_a_test123_tariff_11_daily_supply_rate": Decimal("1.00"),
+        "sensor.ergon_a_test123_tariff_33_usage_rate": Decimal("0.20"),
+        "sensor.ergon_a_test123_tariff_33_daily_supply_rate": None,
+    }
+    assert ha.sensors == expected
+
+    ergon.change_rate("0.32")
+    ledger.set_runtime("rates_last_fetch_date", "")
+    await coordinator.run_once("scheduled")
+    expected["sensor.ergon_a_test123_tariff_11_usage_rate"] = Decimal("0.32")
+    assert ha.sensors == expected
+
+    ha.sensors.clear()
+    ergon.calls.clear()
+    ledger.set_runtime("portal_sync_paused", "Portal needs verification.")
+    restarted, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    await restarted.run_once("startup")
+    assert ha.sensors == expected
+    assert ergon.calls == []
+
+
+@pytest.mark.asyncio
+async def test_tariff_sensor_failure_allows_statistics_and_other_sensors(ledger, ergon, ha):
+    ha.fail_sensor = "sensor.ergon_a_test123_tariff_11_usage_rate"
+    coordinator, _ = make_recording_coordinator(FakeSettings(), ledger, ergon, ha)
+    summary = await coordinator.run_once("startup")
+    assert "import_error: Could not update tariff sensor." in summary.errors
+    assert ha.sensors["sensor.ergon_a_test123_tariff_11_daily_supply_rate"] == Decimal("1.00")
+    assert any(call.metadata.statistic_id == "ergon:a_test123_tariff_11" for call in ha.calls)
 
 
 @pytest.mark.asyncio

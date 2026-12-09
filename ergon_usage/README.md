@@ -15,6 +15,12 @@ sync status — never your credentials.
   supply price.
 - Imports hourly energy usage per tariff as Home Assistant statistics named
   `ergon:<tariff>` and per-tariff cost statistics named `ergon:<tariff>_cost`.
+- Publishes the latest saved usage rate (AUD/kWh) and daily supply charge
+  (AUD/day) as Home Assistant sensors for each tariff. Find them under
+  **Developer tools → States** as `sensor.ergon_<account>_<tariff>_usage_rate`
+  and `sensor.ergon_<account>_<tariff>_daily_supply_rate`. If Ergon omits a
+  daily supply charge, that sensor shows `unavailable`. The add-on recreates
+  these states after a Home Assistant restart on its next sync or republish.
 - Seeds historical usage from an Ergon NEM12 export.
 - Re-syncs every `poll_interval_hours` for today and the previous three Brisbane
   days. Each sync checks those three completed days for all 24 hourly readings

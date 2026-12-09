@@ -272,8 +272,10 @@ class Coordinator:
         async with self._run_lock:
             paused_error = self._ledger.get_runtime(PORTAL_PAUSE_KEY)
             if reason not in {"republish", "csv_import"} and paused_error:
-                return RunSummary(reason, 0, 0, 0, 0, 0, errors=(paused_error,))
-            if reason == "csv_import":
+                errors = [paused_error]
+                await self._publish_rates(errors)
+                summary = RunSummary(reason, 0, 0, 0, 0, 0, errors=tuple(errors))
+            elif reason == "csv_import":
                 summary = await self._import_csv(csv_data or b"")
             else:
                 summary = await self._run(reason)
@@ -311,6 +313,7 @@ class Coordinator:
             except Nem12Error as error:
                 errors.append(str(error))
             else:
+                await self._publish_rates(errors)
                 result = self._ledger.upsert_readings(readings, preserve_existing=True)
                 imported = result.new
                 saved_tariffs = self._ledger.distinct_tariffs(self._account_id)
@@ -381,6 +384,7 @@ class Coordinator:
                     self._account_id,
                     ", ".join(self._tariffs),
                 )
+            await self._publish_rates(errors)
             await self._publish(errors, None)
             return RunSummary(
                 reason=reason,
@@ -400,6 +404,7 @@ class Coordinator:
             days = [date.fromisoformat(value) for value in saved_batch.split()]
             remaining = [day for day in days if day in pending]
             if remaining:
+                await self._publish_rates(errors)
                 processed, failed = await self._backfill_batch(errors, resume_days=remaining)
                 return RunSummary(
                     reason=reason,
@@ -420,6 +425,7 @@ class Coordinator:
             self._ledger.set_runtime(RATES_LAST_FETCH_DATE, self._today_brisbane().isoformat())
             if rate_result.changed:
                 rate_boundary = rate_result.earliest_affected_boundary
+        await self._publish_rates(errors)
 
         # Billing-period rollover (bill_day_of_month): reconcile supply
         # costs once per period so HA tracks the CURRENT bill.
@@ -804,6 +810,30 @@ class Coordinator:
                     return None
                 await self._sleep(min(MAX_BACKOFF_SECONDS, 2**attempt) + self._random_func())
                 attempt += 1
+
+    async def _publish_rates(self, errors: list[str]) -> None:
+        account_id = self._account_id or self._ledger.any_account_id()
+        scope = self._ledger.rate_scope(account_id)
+        if scope is None:
+            return
+        account_id, tariffs = scope
+        for tariff in tariffs:
+            periods = self._ledger.rate_periods(account_id, tariff)
+            if not periods:
+                continue
+            rate = periods[-1]
+            slug = statistic_id(account_id, tariff).split(":", 1)[1]
+            sensors = (
+                ("usage_rate", "usage rate", "AUD/kWh", rate.per_kwh_aud),
+                ("daily_supply_rate", "daily supply rate", "AUD/day", rate.daily_supply_aud),
+            )
+            for suffix, label, unit, value in sensors:
+                try:
+                    await self._home_assistant.set_rate_sensor(
+                        f"sensor.ergon_{slug}_{suffix}", f"Ergon {tariff} {label}", unit, value
+                    )
+                except ErgonError as error:
+                    errors.append(self._sanitize(error))
 
     async def _publish(self, errors: list[str], earliest: datetime | None) -> None:
         """Recalculate and import energy and cost statistics from ``earliest``."""

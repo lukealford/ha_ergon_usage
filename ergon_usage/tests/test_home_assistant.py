@@ -1,4 +1,4 @@
-"""Tests for the Home Assistant Supervisor statistics WebSocket client."""
+"""Tests for the Home Assistant Supervisor API client."""
 
 from dataclasses import dataclass
 import asyncio
@@ -75,6 +75,49 @@ async def ws_server():
 
 def make_client(server: FakeHAServer) -> HomeAssistantClient:
     return HomeAssistantClient(TOKEN, base_url=server.url)
+
+
+@pytest.mark.asyncio
+async def test_set_rate_sensor_posts_state_through_supervisor():
+    received = []
+
+    async def state_handler(request: web.Request) -> web.Response:
+        received.append((
+            request.match_info["entity_id"], request.headers["Authorization"], await request.json()
+        ))
+        return web.json_response({}, status=201)
+
+    app = web.Application()
+    app.router.add_post("/core/api/states/{entity_id}", state_handler)
+    async with TestServer(app) as server:
+        client = HomeAssistantClient(TOKEN, api_url=str(server.make_url("/core/api")))
+        await client.set_rate_sensor(
+            "sensor.ergon_tariff_11_usage_rate", "Ergon Tariff 11 usage rate",
+            "AUD/kWh", Decimal("0.28895"),
+        )
+        await client.set_rate_sensor(
+            "sensor.ergon_tariff_33_daily_supply_rate", "Ergon Tariff 33 daily supply rate",
+            "AUD/day", None,
+        )
+
+    assert received == [
+        (
+            "sensor.ergon_tariff_11_usage_rate",
+            f"Bearer {TOKEN}",
+            {"state": "0.28895", "attributes": {
+                "friendly_name": "Ergon Tariff 11 usage rate",
+                "unit_of_measurement": "AUD/kWh",
+            }},
+        ),
+        (
+            "sensor.ergon_tariff_33_daily_supply_rate",
+            f"Bearer {TOKEN}",
+            {"state": "unavailable", "attributes": {
+                "friendly_name": "Ergon Tariff 33 daily supply rate",
+                "unit_of_measurement": "AUD/day",
+            }},
+        ),
+    ]
 
 
 def usage_points() -> list[StatisticPoint]:
